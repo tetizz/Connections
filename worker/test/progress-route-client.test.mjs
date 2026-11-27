@@ -7,7 +7,7 @@ function section(start,end){const a=source.indexOf(start),b=source.indexOf(end,a
 const plain=x=>JSON.parse(JSON.stringify(x));
 const flush=()=>new Promise(resolve=>setImmediate(resolve));
 function fixture({holdHydration=false}={}){
- const requests=[],renders=[],events=[],submissions=[],statuses=[],scrolls=[],clears=[],hydrations=[],cards=[];
+ const requests=[],renders=[],events=[],submissions=[],statuses=[],scrolls=[],clears=[],saves=[],hydrations=[],cards=[];
  const state={activeSearchOwner:'search:test-search',searchJobs:new Map(),players:{},currentChain:null};
  const elements=new Map();
  const element=key=>{if(!elements.has(key))elements.set(key,{hidden:false,disabled:false,className:'',innerHTML:'',dataset:{},children:[],setAttribute(){},querySelectorAll:()=>key==='#cards'?cards:[],appendChild(x){this.children.push(x);},removeChild(){this.children.shift();},scrollIntoView(){scrolls.push(key);}});return elements.get(key);};
@@ -18,7 +18,7 @@ function fixture({holdHydration=false}={}){
   wait:async()=>{},$:element,document:{createElement:()=>({}),querySelector:element},
   window:{SavedRoutes:{}},esc:String,stepText:n=>`${n} steps`,statusText:String,
   showStatus:(kind,text)=>statuses.push({kind,text}),showServerJobProgress:job=>statuses.push({kind:'working',text:job.progress}),
-  renderSearchQueue:()=>{},finishSearchQueue:()=>{},saveActiveJob:()=>{},clearActiveJob:id=>clears.push(id),
+  renderSearchQueue:()=>{},finishSearchQueue:()=>{},saveActiveJob:(saved,expected)=>saves.push({saved,expected}),clearActiveJob:id=>clears.push(id),
   renderChain:chain=>{state.currentChain=chain;renders.push(plain(chain));element("#copy-share").dataset.shareUrl=context.buildLongShareUrl(chain);},
   setActiveChip:()=>{},metaShape:x=>x,hydratePlayers:()=>holdHydration?new Promise(resolve=>hydrations.push(resolve)):Promise.resolve(),nameOf:String,isValidProofTime:Number.isFinite,compactGraphLabel:String,
   submitLeaderboardChain:(...args)=>submissions.push(args),recordSearchEvent:(outcome,detail)=>events.push({outcome,detail}),
@@ -37,7 +37,7 @@ function fixture({holdHydration=false}={}){
  const run=()=>context.runServerSearchFlow({start:'alice',target:'bob',range:'all',analyticsBase:{searchId:'test-search'},mode:{label:'all history'},btn:element('button'),status:element('status'),logEl:element('log')});
  const poll=()=>context.pollServerSearchJob('job-current',{analyticsBase:{searchId:'test-search'},isCurrent:()=>state.activeSearchOwner==='search:test-search'});
  const reply=async job=>{const pending=requests.find(r=>!r.replied);assert.ok(pending,'an actual request must be pending');pending.replied=true;pending.resolve(plain(job));await flush();};
- return {context,state,requests,renders,events,submissions,statuses,scrolls,clears,hydrations,cards,element,run,poll,reply};
+ return {context,state,requests,renders,events,submissions,statuses,scrolls,clears,saves,hydrations,cards,element,run,poll,reply};
 }
 function chain(path=['alice','mid','other','bob'],offset=0){return {found:true,path,length:path.length-1,hops:path.slice(1).map((to,i)=>({from:path[i],to,url:`https://www.chess.com/game/live/${100+offset+i}`}))};}
 function job(route=null,status='running'){return {id:'job-current',policyVersion:'fresh-search-v2',start:'alice',target:'bob',range:'all',status,shortestVerified:status==='found',progress:'Checking for a shorter route',stats:{expanded:1,requests:2,cached:0},chain:route};}
@@ -77,6 +77,25 @@ test('a rejected start cannot replace or clear an unrelated saved job',async()=>
   assert.deepEqual(f.renders,[]);
   assert.deepEqual(f.submissions,[]);
  }
+});
+test('a foreground start saves the request ID before dispatch and keeps it when acknowledgment is lost',async()=>{
+ const f=fixture(),done=f.run();
+ assert.equal(f.requests.length,1);
+ const sent=JSON.parse(f.requests[0].options.body);
+ assert.equal(f.saves[0]?.saved.id,sent.searchId);
+ assert.equal(f.saves[0]?.saved.pendingStart,true);
+ await f.reply(null);await done;
+ assert.equal(f.saves.length,1);
+ assert.deepEqual(f.clears,[]);
+ assert.match(f.statuses.at(-1).text,/reload.*same request/i);
+});
+
+test('an acknowledged foreground start replaces only its own pending record',async()=>{
+ const f=fixture(),done=f.run();
+ await f.reply(job(chain(),'found'));await done;
+ assert.equal(f.saves.length,2);
+ assert.equal(f.saves[1].saved.pendingStart,undefined);
+ assert.equal(f.saves[1].expected,f.saves[0].saved);
 });
 test('initial running route is provisional and background polling never repeats its render or completion effects',async()=>{
  const f=fixture(),first=chain(),done=f.run();await f.reply(job(first));await done;assert.equal(f.renders.length,1);assert.equal(f.events.length,0);assert.equal(f.submissions.length,0);assert.ok(f.statuses.every(s=>s.kind!=='done'));
@@ -144,11 +163,11 @@ test('a stopped result returned by search start needs no extra poll', async () =
  assert.match(f.statuses.at(-1).text, /time limit/);
 });
 
-test('a server start network failure reports unavailable without requesting a limited fallback',async()=>{
+test('a server start network failure keeps the request recoverable without requesting a limited fallback',async()=>{
  const f=fixture(),done=f.run();f.requests[0].reject(new Error('Failed to fetch'));await done;
  assert.equal(await done,true);assert.equal(f.renders.length,0);
- assert.match(f.statuses.at(-1).text,/full search service could not connect/);
- assert.match(f.statuses.at(-1).text,/no limited search was substituted/);
+ assert.match(f.statuses.at(-1).text,/start could not be confirmed.*reload to check the same request/i);
+ assert.deepEqual(f.requests.map(request=>new URL(request.url).pathname),['/search/start']);
 });
 
 test('an accepted ordinary search releases the submit button so a new foreground pair can replace its live updates',async()=>{

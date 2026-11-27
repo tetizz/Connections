@@ -3634,6 +3634,8 @@
     }
     const searchOwner = `search:${analyticsBase.searchId}`;
     const isCurrent = () => state.activeSearchOwner === searchOwner;
+    if (!isCurrent()) return true;
+    const startRecord = { id: analyticsBase.searchId, searchId: analyticsBase.searchId, start, target, range, pendingStart: true };
 
     let activeJob = null;
     let lastMessage = "";
@@ -3657,6 +3659,7 @@
       showStatus("working", "starting server search...");
       logLine(`queued ${start} -> ${target} (${mode.label})`);
 
+      saveActiveJob(startRecord);
       const { data } = await fetchJsonWithRetry(
         `${remoteBase}/search/start`,
         {
@@ -3685,7 +3688,7 @@
       if (job.policyVersion !== SEARCH_POLICY_VERSION) throw Object.assign(new Error("Start a new fresh search."), { code: "SEARCH_POLICY_EXPIRED" });
       activeJob = job;
       state.searchJobs.set(job.id, job);
-      saveActiveJob({ id: job.id, generation: job.generation, start, target, range, searchId: analyticsBase.searchId, policyVersion: job.policyVersion });
+      saveActiveJob({ id: job.id, generation: job.generation, start, target, range, searchId: analyticsBase.searchId }, startRecord);
       renderSearchQueue(job);
       // Only starting a request is exclusive. Once accepted, this durable job
       // can continue while the visitor submits another pair.
@@ -3891,6 +3894,9 @@
       if (error?.code === "SEARCH_SUPERSEDED") return true;
       if (!isCurrent()) return true;
       logLine(`server search unavailable: ${error.message}`);
+      if (!activeJob && [400, 401, 403, 409, 410, 422, 429].includes(error?.status)) {
+        clearActiveJob(startRecord.id, startRecord.generation);
+      }
       if (error?.status === 409 || error?.code === "SEARCH_GENERATION_CHANGED") {
         if (activeJob?.id) clearActiveJob(activeJob.id, activeJob.generation);
         showStatus("error", "This search attempt was replaced. Start a new search.");
@@ -3913,8 +3919,7 @@
           "Reload this page to resume the same search instead of starting over.");
         return true;
       }
-      const unavailable = error?.code !== "SEARCH_PROTOCOL_ERROR" &&
-        (error?.status == null || [404, 405, 502, 503, 504].includes(error.status));
+      const unavailable = error?.status == null || [404, 405, 408, 500, 502, 503, 504].includes(error.status);
       if (!unavailable) {
         showStatus("error", error?.status === 429
           ? "The search service is cooling down. Try again after its rate limit clears."
@@ -3923,8 +3928,8 @@
         return true;
       }
       showStatus("error", knownChain?.found
-        ? "Your last verified route is still shown. The full search service could not connect; try again to continue looking for a shorter route."
-        : "The full search service could not connect. Try again; no limited search was substituted.");
+        ? "Your last verified route is still shown. The new search start could not be confirmed. Reload to check the same request."
+        : "The search start could not be confirmed. Reload to check the same request.");
       recordSearchEvent("error", { ...analyticsBase, error: error.message });
       return true;
     } finally {
@@ -3939,6 +3944,7 @@
     initialChain = null,
     generation = undefined,
     onGeneration = null,
+    onFirstSnapshot = null,
     isCurrent = () => true,
   } = {}) {
     const remoteBase = workerBase();
@@ -4027,6 +4033,8 @@
           }
         } catch { /* The in-memory pin remains effective when storage is unavailable. */ }
       }
+      onFirstSnapshot?.(next);
+      onFirstSnapshot = null;
       job = mergeSearchJobSnapshot(data?.job);
       if (!job) throw new Error("job missing");
       if (background) renderSearchQueue(job);
@@ -4358,6 +4366,13 @@
       const job = await pollServerSearchJob(record.id, {
         generation: record.generation,
         onGeneration: generation => {record.generation = generation;},
+        onFirstSnapshot: () => {
+          if (!record.pendingStart) return;
+          const acknowledged = { ...record };
+          delete acknowledged.pendingStart;
+          saveActiveJob(acknowledged, record);
+          record = acknowledged;
+        },
         analyticsBase: {
           searchId: resumeSearchId,
           start: record.start,
@@ -4405,6 +4420,12 @@
       if (error?.status === 410 || error?.code === "SEARCH_POLICY_EXPIRED") {
         clearActiveJob(record.id, record.generation);
         showStatus("error", "This search has expired. Start a new search.");
+        return;
+      }
+      if (record.pendingStart) {
+        showStatus("error", "The search start could not be confirmed yet. Reload to check the same request.");
+        const message = $("#queue-message");
+        if (message) message.textContent = error?.message || "Start acknowledgment unavailable.";
         return;
       }
       saveActiveJob(record, record);
@@ -4470,7 +4491,6 @@
     } catch { /* Searching remains available when browser storage is blocked. */ }
     $("#setting-username").value = start;
 
-    clearActiveJob();
     state.topTraceOpenedBranch = null;
     state.latestTopTraceTree = null;
     const knownChain = savedVerifiedRoute(start, target);

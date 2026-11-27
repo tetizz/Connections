@@ -217,6 +217,27 @@ test('ordinary reload forwards a saved pin and retains a newly adopted pin after
   }
 });
 
+test('a reloaded pending foreground start is acknowledged only through the saved ID lookup', async () => {
+  for (const generation of [firstGeneration, undefined]) {
+    const f = pollFixture([{...job(generation, 'timeout'), progress:'Saved attempt found'}]);
+    f.records.set('active', JSON.stringify({id:'test-job', start:'alpha', target:'omega',
+      policyVersion:'fresh-search-v2', pendingStart:true, ts:Date.now()}));
+    Object.assign(f.context, {
+      Math, $: () => ({value:''}), savedVerifiedRoute: () => null, showStatus() {},
+      renderSearchQueue() {}, finishSearchQueue() {}, renderChain() {}, searchCanResume: () => true, isSearchComplete: () => false,
+    });
+    vm.runInContext(extract('  function saveActiveJob(', '  function clearActiveJob(') +
+      extract('  async function resumeActiveSearchJob(', '  function warmSharedCaches('), f.context);
+    await f.context.resumeActiveSearchJob();
+    assert.equal(f.requests.length, 1);
+    assert.equal(new URL(f.requests[0]).pathname, '/search/job');
+    assert.equal(new URL(f.requests[0]).searchParams.get('id'), 'test-job');
+    const acknowledged = JSON.parse(f.records.get('active'));
+    assert.equal(acknowledged.pendingStart, undefined);
+    assert.equal(acknowledged.generation, generation);
+  }
+});
+
 test('pinned cleanup preserves a newer attempt saved by another tab', () => {
   const records = new Map([['active', JSON.stringify({id: 'test-job', generation: secondGeneration})]]);
   const state = {searchJobs: new Map([['test-job', job(secondGeneration)]])};

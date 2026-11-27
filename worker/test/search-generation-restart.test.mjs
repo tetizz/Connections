@@ -196,3 +196,116 @@ test('a claim whose generation becomes terminal before its transaction cannot re
   assert.deepEqual(await f.object.readJob(), terminal);
   assert.equal(f.calls(), 0);
 });
+
+test('generation-pinned polling returns only the current native attempt', async t => {
+  const f = await fixture(t);
+  await f.start();
+  const current = await f.object.readJob();
+  await f.storage.put('job', {...current, processingUntil: f.now + 30_000});
+  const read = generation => worker.fetch(new Request(
+    `https://worker.test/search/job?id=${current.id}&generation=${generation}`), f.env);
+  const matching = await read(current.generation);
+  assert.equal(matching.status, 200);
+  assert.equal((await matching.json()).job.generation, current.generation);
+  f.env.GAMES_CACHE.get = async key => {
+    if (key === api.searchPublicJobKey(current.id)) return api.publicSearchJob(f.old);
+    return null;
+  };
+  const stale = await read(oldGeneration);
+  assert.equal(stale.status, 409);
+  assert.equal(f.calls(), 0);
+});
+
+test('invalid requested generation is rejected before native polling or scheduling', async t => {
+  const f = await fixture(t);
+  let reads = 0;
+  f.env.__SEARCH_JOB_LOCAL.object = {async applyAction() {reads++; throw new Error('should not read');}};
+  for (const generation of ['', 'invalid', '11111111-1111-1111-8111-111111111111']) {
+    const background = [];
+    const response = await worker.fetch(new Request(
+      `https://worker.test/search/job?id=${f.old.id}&generation=${generation}`),
+    f.env, {waitUntil(promise) {background.push(promise);}});
+    await Promise.all(background);
+    assert.equal(response.status, 400);
+    assert.equal(background.length, 0);
+  }
+  assert.equal(reads, 0);
+  assert.equal(f.calls(), 0);
+});
+
+for (const fallback of ['public', 'raw-job']) {
+  test(`generation-pinned polling rejects a prior ${fallback} fallback without scheduling`, async t => {
+    const f = await fixture(t);
+    const requested = '22222222-2222-4222-8222-222222222222';
+    const old = {...f.old, status: 'running', createdAt: f.now, updatedAt: f.now,
+      runControl: undefined, processingUntil: f.now + 30_000, search: api.initialSearchState('alpha', 'omega')};
+    const snapshot = api.publicSearchJob(old);
+    f.env.__SEARCH_JOB_LOCAL.object = {async applyAction() {
+      if (fallback === 'raw-job') throw new Error('fixture native unavailable');
+      return {body: {job: null}};
+    }};
+    f.env.GAMES_CACHE.get = async key => {
+      if (fallback === 'public' && key === api.searchPublicJobKey(old.id)) return snapshot;
+      if (fallback === 'raw-job' && key === api.searchJobKey(old.id)) return old;
+      return null;
+    };
+    const background = [];
+    const response = await worker.fetch(new Request(
+      `https://worker.test/search/job?id=${old.id}&generation=${requested}`),
+    f.env, {waitUntil(promise) {background.push(promise);}});
+    await Promise.all(background);
+    assert.equal(response.status, 503);
+    assert.equal(background.length, 0);
+    assert.equal(f.calls(), 0);
+  });
+
+  test(`matching pinned and legacy polling retain the ${fallback} fallback`, async t => {
+    const f = await fixture(t);
+    const done = {...f.old, status: 'found', createdAt: f.now, updatedAt: f.now, runControl: undefined,
+      shortestVerified: true, chain: {found: true, path: ['alpha', 'middle', 'omega'], hops: []}};
+    const snapshot = api.publicSearchJob(done);
+    f.env.__SEARCH_JOB_LOCAL.object = {async applyAction() {
+      if (fallback === 'raw-job') throw new Error('fixture native unavailable');
+      return {body: {job: null}};
+    }};
+    f.env.GAMES_CACHE.get = async key => {
+      if (fallback === 'public' && key === api.searchPublicJobKey(done.id)) return snapshot;
+      if (fallback === 'raw-job' && key === api.searchJobKey(done.id)) return done;
+      return null;
+    };
+    for (const suffix of [`&generation=${oldGeneration}`, '']) {
+      const response = await worker.fetch(new Request(
+        `https://worker.test/search/job?id=${done.id}${suffix}`), f.env);
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).job.generation, oldGeneration);
+    }
+    assert.equal(f.calls(), 0);
+  });
+}
+
+for (const matchingSlot of ['finished', 'progress']) {
+  test(`pinned polling finds matching ${matchingSlot} public data despite another-generation slot`, async t => {
+    const f = await fixture(t);
+    const matchingGeneration = '22222222-2222-4222-8222-222222222222';
+    const publicJob = generation => api.publicSearchJob({
+      ...f.old, generation, status: 'found', shortestVerified: true,
+      createdAt: f.now, updatedAt: f.now, runControl: undefined,
+      chain: {found: true, path: ['alpha', 'middle', 'omega'], hops: []},
+    });
+    f.env.__SEARCH_JOB_LOCAL.object = {async applyAction() {return {body: {job: null}};}};
+    f.env.GAMES_CACHE.get = async key => {
+      if (key.startsWith('search:public-finished:')) {
+        return publicJob(matchingSlot === 'finished' ? matchingGeneration : oldGeneration);
+      }
+      if (key === api.searchPublicJobKey(f.old.id)) {
+        return publicJob(matchingSlot === 'progress' ? matchingGeneration : oldGeneration);
+      }
+      return null;
+    };
+    const response = await worker.fetch(new Request(
+      `https://worker.test/search/job?id=${f.old.id}&generation=${matchingGeneration}`), f.env);
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).job.generation, matchingGeneration);
+    assert.equal(f.calls(), 0);
+  });
+}

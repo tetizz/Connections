@@ -544,13 +544,13 @@
   function saveTopTraceBatch(start, results, options = {}) {
     try {
       if (options.batchId && state.topTraceActiveBatchId && options.batchId !== state.topTraceActiveBatchId) return;
-      const signature = JSON.stringify([start, options.batchId || "", results.map(item => [item.player?.username, item.status, item.searchId, item.job?.id,
+      const signature = JSON.stringify([start, options.batchId || "", results.map(item => [item.player?.username, item.status, item.searchId, item.job?.id, item.job?.generation,
         item.job?.shortestVerified === true, item.retryAt || 0, serverChainIdentity(item.job?.chain)])]);
       if (state.topTracePersistedSignature === signature && Date.now() - Number(state.topTracePersistedAt || 0) < 10000) return;
       localStorage.setItem(LS_TOP_TRACE_KEY, JSON.stringify({ start, policyVersion: SEARCH_POLICY_VERSION,
         batchId: options.batchId, startedAt: options.startedAt || Date.now(), ts: Date.now(), results: results.map(item => ({ player: item.player, status: item.status,
           ms: item.ms, steps: item.steps, searchId: item.searchId, error: item.error, retryAt: item.retryAt, pollFailures: item.pollFailures,
-          job: item.job ? { id: item.job.id, start: item.job.start, target: item.job.target,
+          job: item.job ? { id: item.job.id, generation: item.job.generation, start: item.job.start, target: item.job.target,
             status: item.job.status, policyVersion: item.job.policyVersion, range: item.job.range,
             chain: item.job.chain, shortestVerified: item.job.shortestVerified,
             stats: item.job.stats, progress: item.job.progress, createdAt: item.job.createdAt } : null })) }));
@@ -701,6 +701,8 @@
     const remoteBase = workerBase();
     if (!remoteBase || !target || start === target) return { ...result, status: "skipped", ms: 0 };
     let job = options.existing?.job || null;
+    let generation = job?.generation;
+    const validGeneration = value => typeof value === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
     let lastValidJob = null;
     const update = () => {
       const current = { ...result, status: ["queued", "running"].includes(job?.status) ? "running" : job?.status || "paused",
@@ -709,20 +711,30 @@
       options.onUpdate?.(current);
       return current;
     };
-    const validate = (next, expectedId = null) => {
+    const validate = (next, expectedId = null, acknowledgedStart = false) => {
       if (!next?.id) throw Object.assign(new Error("The search service returned no job."), { code: "SEARCH_PROTOCOL_ERROR" });
       if (next.policyVersion !== SEARCH_POLICY_VERSION) throw Object.assign(new Error("This job belongs to an older search policy. Start a fresh search."), { code: "SEARCH_POLICY_EXPIRED" });
       if (next.start !== start || next.target !== target || (expectedId && next.id !== expectedId)) {
         throw Object.assign(new Error("The search response does not match the requested player pair."), { code: "SEARCH_PROTOCOL_ERROR" });
       }
+      if (next.generation !== undefined && !validGeneration(next.generation)) {
+        throw Object.assign(new Error("The search service returned an invalid attempt."), {code: "SEARCH_PROTOCOL_ERROR"});
+      }
+      if (generation !== undefined && (next.generation === undefined || (!acknowledgedStart && next.generation !== generation))) {
+        throw Object.assign(new Error("Search attempt changed. Start the intended search again."), {code: "SEARCH_GENERATION_CHANGED"});
+      }
       if (next.chain?.found && (window.SavedRoutes?.routeStepCount(next.chain) == null ||
           next.chain.path[0] !== start || next.chain.path.at(-1) !== target || pathHasBlockedUser(next.chain.path))) {
         throw Object.assign(new Error("The route proof does not match the requested players."), { code: "SEARCH_PROTOCOL_ERROR" });
       }
+      if (next.generation !== undefined) generation = next.generation;
       lastValidJob = next;
       return next;
     };
     try {
+      if (generation !== undefined && !validGeneration(generation)) {
+        throw Object.assign(new Error("The saved search attempt is invalid."), {code: "SEARCH_PROTOCOL_ERROR"});
+      }
       if (!job?.id || TERMINAL_SEARCH_STATUSES.has(job.status)) {
         // Save the idempotency key before the server can accept this start.
         // A reload after an unanswered POST must reuse the same search.
@@ -731,14 +743,15 @@
           method: "POST", headers: { "Content-Type": "application/json", "Accept": "application/json" },
           body: JSON.stringify({ start, target, range: "all", searchId: id }),
         }, { attempts: 3, timeoutMs: 12000, stopOnRateLimit: true });
-        job = validate(data?.job);
+        job = validate(data?.job, null, true);
       } else validate(job);
       const initial = update();
       if (options.startOnly) return initial;
       let pollAttempt = 0;
       while (["queued", "running"].includes(job.status) && performance.now() - started < TOP_TRACE_HARD_LIMIT_MS && runId === state.topTraceRunId) {
         if (pollAttempt++ > 0) await wait(Math.min(1800, TOP_TRACE_POLL_INTERVAL_MS + pollAttempt * 75));
-        const { data } = await fetchJsonWithRetry(`${remoteBase}/search/job?id=${encodeURIComponent(job.id)}`, {
+        const generationQuery = generation === undefined ? "" : `&generation=${encodeURIComponent(generation)}`;
+        const { data } = await fetchJsonWithRetry(`${remoteBase}/search/job?id=${encodeURIComponent(job.id)}${generationQuery}`, {
           headers: { "Accept": "application/json" },
         }, { attempts: options.pollOnce ? 1 : 3, timeoutMs: options.pollOnce ? 7000 : 12000, stopOnRateLimit: true });
         if (runId !== state.topTraceRunId) return { ...update(), status: "cancelled" };
@@ -754,7 +767,8 @@
       if (job.chain?.found && job.shortestVerified !== true) return { ...current, status: "paused" };
       return { ...current, status: job.chain?.found ? "found" : job.status || "not_found" };
     } catch (error) {
-      if (options.pollOnce && lastValidJob && !["SEARCH_POLICY_EXPIRED", "SEARCH_PROTOCOL_ERROR"].includes(error?.code)) {
+      if (options.pollOnce && lastValidJob && error?.status !== 409 &&
+          !["SEARCH_POLICY_EXPIRED", "SEARCH_PROTOCOL_ERROR", "SEARCH_GENERATION_CHANGED"].includes(error?.code)) {
         const failures = Number(result.pollFailures || 0) + 1;
         return { ...result, job: lastValidJob, status: failures < SERVER_POLL_RETRY_LIMIT ? "running" : "paused", pollFailures: failures,
           retryAt: Date.now() + Math.max(1000, Number(error?.retryAfterMs || 0), Math.min(30000, 3000 * 2 ** (failures - 1))),
@@ -3688,8 +3702,13 @@
       const job = data?.job;
       if (job?.policyVersion !== SEARCH_POLICY_VERSION) throw Object.assign(new Error("Start a new fresh search."), { code: "SEARCH_POLICY_EXPIRED" });
       if (!job?.id) throw Object.assign(new Error("job start failed"), { code: "SEARCH_PROTOCOL_ERROR" });
+      if (job.generation !== undefined &&
+          (typeof job.generation !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(job.generation))) {
+        throw Object.assign(new Error("The search service returned an invalid attempt."), {code: "SEARCH_PROTOCOL_ERROR"});
+      }
       activeJob = job;
-      saveActiveJob({ id: job.id, start, target, range, searchId: analyticsBase.searchId, policyVersion: job.policyVersion });
+      state.searchJobs.set(job.id, job);
+      saveActiveJob({ id: job.id, generation: job.generation, start, target, range, searchId: analyticsBase.searchId, policyVersion: job.policyVersion });
       renderSearchQueue(job);
       // Only starting a request is exclusive. Once accepted, this durable job
       // can continue while the visitor submits another pair.
@@ -3722,10 +3741,10 @@
         };
         const finishKnownRouteCheck = async (finished) => {
           if (!isCurrent()) {
-            clearActiveJob(job.id);
+            clearActiveJob(job.id, job.generation);
             return;
           }
-          if (!searchCanResume(finished)) clearActiveJob(job.id);
+          if (!searchCanResume(finished)) clearActiveJob(job.id, finished?.generation ?? job.generation);
           finishSearchQueue(finished);
           const improved = await applyIfShorter(finished);
           if (isCurrent() && !improved && finished?.status === "timeout" && !searchCanResume(finished)) {
@@ -3749,6 +3768,8 @@
         showSavedRoute("A full-history search is checking for a shorter route in the background.");
         btn.disabled = false;
         pollServerSearchJob(job.id, {
+          generation: job.generation,
+          onGeneration: generation => {job.generation = generation;},
           analyticsBase,
           logLine,
           background: true,
@@ -3758,11 +3779,16 @@
           .then(finishKnownRouteCheck)
           .catch((error) => {
             if (!isCurrent()) {
-              clearActiveJob(job.id);
+              clearActiveJob(job.id, job.generation);
+              return;
+            }
+            if (error?.status === 409 || error?.code === "SEARCH_GENERATION_CHANGED") {
+              clearActiveJob(job.id, job.generation);
+              showSavedRoute("This search attempt was replaced. Start a new search to continue checking.");
               return;
             }
             if (error?.status === 404 || error?.status === 410) {
-              clearActiveJob(job.id);
+              clearActiveJob(job.id, job.generation);
               finishSearchQueue({
                 ...job,
                 status: "expired",
@@ -3781,7 +3807,7 @@
       let instantChainKey = "";
       if (job.chain?.found) {
         if (TERMINAL_SEARCH_STATUSES.has(job.status)) {
-          if (!searchCanResume(job)) clearActiveJob(job.id);
+          if (!searchCanResume(job)) clearActiveJob(job.id, job.generation);
           finishSearchQueue(job);
           await applyServerChain(job, analyticsBase, { checking: searchCanResume(job),
             recordOutcome: isSearchComplete(job) ? "found" : null, submit: isSearchComplete(job), isCurrent });
@@ -3798,6 +3824,8 @@
         logLine("found a verified connection; checking for a shorter route");
         btn.disabled = false;
         pollServerSearchJob(job.id, {
+          generation: job.generation,
+          onGeneration: generation => {job.generation = generation;},
           analyticsBase,
           logLine,
           background: true,
@@ -3806,7 +3834,7 @@
         })
           .then(async (finished) => {
             if (!isCurrent()) return;
-            if (!searchCanResume(finished)) clearActiveJob(job.id);
+            if (!searchCanResume(finished)) clearActiveJob(job.id, finished?.generation ?? job.generation);
             finishSearchQueue(finished);
             if (finished?.chain?.found) {
               const finalChainKey = chainKey(finished.chain.path || []);
@@ -3820,6 +3848,11 @@
             }
           })
           .catch((error) => {
+            if (isCurrent() && (error?.status === 409 || error?.code === "SEARCH_GENERATION_CHANGED")) {
+              clearActiveJob(job.id, job.generation);
+              showStatus("error", "This search attempt was replaced. Start a new search.");
+              return;
+            }
             logLine(`shorter-route check paused: ${error.message}`);
           })
           .finally(() => {
@@ -3828,12 +3861,14 @@
         return true;
       }
       const finished = TERMINAL_SEARCH_STATUSES.has(job.status) ? job : await pollServerSearchJob(job.id, {
+        generation: job.generation,
+        onGeneration: generation => {job.generation = generation;},
         analyticsBase,
         logLine,
         isCurrent,
       });
       if (!isCurrent()) return true;
-      if (!searchCanResume(finished)) clearActiveJob(job.id);
+      if (!searchCanResume(finished)) clearActiveJob(job.id, finished?.generation ?? job.generation);
       finishSearchQueue(finished);
       if (finished?.chain?.found) {
         const finalChainKey = chainKey(finished.chain.path || []);
@@ -3879,8 +3914,13 @@
       if (error?.code === "SEARCH_SUPERSEDED") return true;
       if (!isCurrent()) return true;
       logLine(`server search unavailable: ${error.message}`);
+      if (error?.status === 409 || error?.code === "SEARCH_GENERATION_CHANGED") {
+        if (activeJob?.id) clearActiveJob(activeJob.id, activeJob.generation);
+        showStatus("error", "This search attempt was replaced. Start a new search.");
+        return true;
+      }
       if (error?.status === 410 || error?.code === "SEARCH_POLICY_EXPIRED") {
-        clearActiveJob(activeJob?.id || "");
+        clearActiveJob(activeJob?.id || "", activeJob?.generation);
         showStatus("error", "This search has expired. Start a new search.");
         return true;
       }
@@ -3920,10 +3960,17 @@
     logLine = null,
     background = false,
     initialChain = null,
+    generation = undefined,
+    onGeneration = null,
     isCurrent = () => true,
   } = {}) {
     const remoteBase = workerBase();
     if (!remoteBase || !id) return null;
+    const validGeneration = value => typeof value === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
+    let pinnedGeneration = generation ?? state.searchJobs.get(id)?.generation;
+    if (pinnedGeneration !== undefined && !validGeneration(pinnedGeneration)) {
+      throw Object.assign(new Error("The saved search attempt is invalid."), {code: "SEARCH_PROTOCOL_ERROR"});
+    }
     let job = null;
     let displayedChain = initialChain;
     let attempt = 0;
@@ -3944,8 +3991,9 @@
     for (;;) {
       checkPoll();
       const previous = state.searchJobs.get(id);
-      const previousStats = previous?.stats || {};
+      const previousStats = previous?.generation === pinnedGeneration ? previous?.stats || {} : {};
       const params = new URLSearchParams({ id });
+      if (pinnedGeneration !== undefined) params.set("generation", pinnedGeneration);
       if (Number(previousStats.expanded || 0) > 0) params.set("minExpanded", String(Number(previousStats.expanded || 0)));
       if (Number(previousStats.cached || 0) > 0) params.set("minCached", String(Number(previousStats.cached || 0)));
       let data = null;
@@ -3962,6 +4010,7 @@
         }
         consecutiveFailures = 0;
       } catch (error) {
+        if (error?.status === 409) throw error;
         consecutiveFailures++;
         if (!error?.retryable || consecutiveFailures > SERVER_POLL_RETRY_LIMIT) throw error;
         const retryDelay = Math.max(Number(error.retryAfterMs || 0), Math.min(3000, 300 * (2 ** (consecutiveFailures - 1))));
@@ -3978,8 +4027,25 @@
       }
 
       if (data?.job?.policyVersion !== SEARCH_POLICY_VERSION) {
-        clearActiveJob(id);
+        clearActiveJob(id, pinnedGeneration);
         throw Object.assign(new Error("This search belongs to an older policy. Start a new search."), { code: "SEARCH_POLICY_EXPIRED" });
+      }
+      const next = data.job;
+      if (next.id !== id || (next.generation !== undefined && !validGeneration(next.generation))) {
+        throw Object.assign(new Error("The search service returned an invalid attempt."), {code: "SEARCH_PROTOCOL_ERROR"});
+      }
+      if (pinnedGeneration !== undefined && next.generation !== pinnedGeneration) {
+        throw Object.assign(new Error("Search attempt changed. Start the intended search again."), {code: "SEARCH_GENERATION_CHANGED"});
+      }
+      if (pinnedGeneration === undefined && next.generation !== undefined) {
+        pinnedGeneration = next.generation;
+        if (onGeneration) onGeneration(pinnedGeneration);
+        try {
+          const saved = JSON.parse(localStorage.getItem(LS_ACTIVE_JOB_KEY) || "null");
+          if (saved?.id === id && saved.generation === undefined) {
+            localStorage.setItem(LS_ACTIVE_JOB_KEY, JSON.stringify({...saved, generation: pinnedGeneration}));
+          }
+        } catch { /* The in-memory pin remains effective when storage is unavailable. */ }
       }
       job = mergeSearchJobSnapshot(data?.job);
       if (!job) throw new Error("job missing");
@@ -4009,6 +4075,10 @@
     const previous = state.searchJobs.get(job.id);
     const terminal = TERMINAL_SEARCH_STATUSES;
     if (!previous) {
+      state.searchJobs.set(job.id, job);
+      return job;
+    }
+    if (previous.generation !== job.generation) {
       state.searchJobs.set(job.id, job);
       return job;
     }
@@ -4248,21 +4318,29 @@
       });
     });
   }
-  function saveActiveJob(job) {
+  function saveActiveJob(job, expected = null) {
     try {
+      if (expected) {
+        const current = JSON.parse(localStorage.getItem(LS_ACTIVE_JOB_KEY) || "null");
+        if (current?.id !== expected.id || current.generation !== expected.generation) return;
+      }
       localStorage.setItem(LS_ACTIVE_JOB_KEY, JSON.stringify({ ...job, policyVersion: SEARCH_POLICY_VERSION, ts: Date.now() }));
     } catch {
       // Non-critical.
     }
   }
 
-  function clearActiveJob(id = "") {
-    if (id) state.searchJobs.delete(id);
+  function clearActiveJob(id = "", generation = undefined) {
+    const scoped = arguments.length > 1;
+    if (id && (!scoped || state.searchJobs.get(id)?.generation === generation)) state.searchJobs.delete(id);
     try {
       const current = JSON.parse(localStorage.getItem(LS_ACTIVE_JOB_KEY) || "null");
-      if (!id || !current?.id || current.id === id) localStorage.removeItem(LS_ACTIVE_JOB_KEY);
+      if ((!id || !current?.id || current.id === id) &&
+          (!scoped || current?.generation === generation)) localStorage.removeItem(LS_ACTIVE_JOB_KEY);
     } catch {
-      try { localStorage.removeItem(LS_ACTIVE_JOB_KEY); } catch { /* Storage can be unavailable for this visit. */ }
+      if (!scoped) {
+        try { localStorage.removeItem(LS_ACTIVE_JOB_KEY); } catch { /* Storage can be unavailable for this visit. */ }
+      }
     }
   }
 
@@ -4298,6 +4376,8 @@
     }, true);
     try {
       const job = await pollServerSearchJob(record.id, {
+        generation: record.generation,
+        onGeneration: generation => {record.generation = generation;},
         analyticsBase: {
           searchId: resumeSearchId,
           start: record.start,
@@ -4307,7 +4387,7 @@
         isCurrent: ownsResume,
       });
       if (!ownsResume()) return;
-      if (!searchCanResume(job)) clearActiveJob(record.id);
+      if (!searchCanResume(job)) clearActiveJob(record.id, record.generation);
       if (!ownsResume()) return;
       finishSearchQueue(job);
       if (job?.chain?.found) {
@@ -4337,12 +4417,17 @@
       }
     } catch (error) {
       if (!ownsResume()) return;
+      if (error?.status === 409 || error?.code === "SEARCH_GENERATION_CHANGED") {
+        clearActiveJob(record.id, record.generation);
+        showStatus("error", "This search attempt was replaced. Start a new search.");
+        return;
+      }
       if (error?.status === 410 || error?.code === "SEARCH_POLICY_EXPIRED") {
-        clearActiveJob(record.id);
+        clearActiveJob(record.id, record.generation);
         showStatus("error", "This search has expired. Start a new search.");
         return;
       }
-      saveActiveJob(record);
+      saveActiveJob(record, record);
       if (!ownsResume()) return;
       showStatus("error",
         "Could not resume live updates yet. The saved search is still available; reload to try again.");

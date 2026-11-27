@@ -77,9 +77,6 @@
       activeIndex: -1,
       field: "start",
       focused: false,
-      timer: null,
-      controller: null,
-      seq: 0,
     },
     ownerCode: "",
     queueTimer: null,
@@ -293,6 +290,10 @@
         if (!profile || typeof profile !== "object" || Array.isArray(profile)) continue;
         const key = username.toLowerCase();
         state.players[key] = { ...profile, ...(state.players[key] || {}) };
+      }
+      if (state.suggest.focused) {
+        const { field, input } = suggestConfig();
+        updateUsernameSuggestions($(input)?.value, field);
       }
     } catch { /* Optional seed metadata must not replace current profiles. */ }
   }
@@ -857,8 +858,7 @@
       : { field: "start", input: "#search-start", box: "#username-suggest" };
   }
 
-  function scheduleUsernameSuggest(value, field = "start") {
-    clearTimeout(state.suggest.timer);
+  function updateUsernameSuggestions(value, field = "start") {
     state.suggest.field = field;
     state.suggest.focused = true;
     const query = cleanUsernameInput(value);
@@ -866,33 +866,7 @@
       hideUsernameSuggest();
       return;
     }
-    renderUsernameSuggest(query, localUsernameSuggestions(query), { loading: true }, field);
-    state.suggest.timer = setTimeout(() => loadUsernameSuggestions(query, field), 180);
-  }
-
-  async function loadUsernameSuggestions(query, field = state.suggest.field) {
-    const config = suggestConfig(field);
-    const input = $(config.input);
-    if (!input || !state.suggest.focused || state.suggest.field !== field || cleanUsernameInput(input.value) !== query) return;
-    state.suggest.controller?.abort();
-    const seq = ++state.suggest.seq;
-    const controller = new AbortController();
-    state.suggest.controller = controller;
-    const remote = await fetchUsernameSuggestions(query, controller.signal).catch(() => []);
-    if (controller.signal.aborted || !state.suggest.focused || seq !== state.suggest.seq || state.suggest.field !== field || cleanUsernameInput(input.value) !== query) return;
-    renderUsernameSuggest(query, mergeUsernameSuggestions(remote, localUsernameSuggestions(query)), {}, field);
-  }
-
-  async function fetchUsernameSuggestions(query, signal) {
-    const remoteBase = String(window.CONNECTIONS_CACHE_API || "").replace(/\/+$/, "");
-    if (!/^https?:\/\//.test(remoteBase)) return [];
-    const res = await fetch(`${remoteBase}/suggest?query=${encodeURIComponent(query)}&limit=${SUGGEST_LIMIT}`, {
-      headers: { "Accept": "application/json" },
-      signal,
-    });
-    if (!res.ok) return [];
-    const data = await res.json();
-    return Array.isArray(data.suggestions) ? data.suggestions.map(normalizeSuggestion).filter(Boolean) : [];
+    renderUsernameSuggest(query, localUsernameSuggestions(query), field);
   }
 
   function localUsernameSuggestions(query) {
@@ -904,25 +878,6 @@
     return all
       .sort((a, b) => suggestionScore(b, q) - suggestionScore(a, q) || a.username.localeCompare(b.username))
       .slice(0, SUGGEST_LIMIT);
-  }
-
-  function mergeUsernameSuggestions(...groups) {
-    const merged = new Map();
-    for (const group of groups) {
-      for (const item of group || []) {
-        if (!item?.username) continue;
-        const current = merged.get(item.username);
-        merged.set(item.username, {
-          ...(current || {}),
-          ...item,
-          avatar: item.avatar || current?.avatar || "",
-          title: item.title || current?.title || "",
-          name: item.name || current?.name || "",
-          country: item.country || current?.country || "",
-        });
-      }
-    }
-    return [...merged.values()].slice(0, SUGGEST_LIMIT);
   }
 
   function normalizeSuggestion(item) {
@@ -954,7 +909,7 @@
     return score;
   }
 
-  function renderUsernameSuggest(query, items, options = {}, field = state.suggest.field) {
+  function renderUsernameSuggest(query, items, field = state.suggest.field) {
     const config = suggestConfig(field);
     const box = $(config.box);
     const input = $(config.input);
@@ -986,7 +941,6 @@
     box.hidden = false;
     box.innerHTML = `
       <div class="username-suggest__panel">
-        ${options.loading ? `<div class="username-suggest__status">Searching players...</div>` : ""}
         ${state.suggest.items.length ? state.suggest.items.map((item, index) => usernameSuggestionRow(item, index, field)).join("") : usernameSuggestEmpty(query)}
         <button class="username-suggest__all" type="button" data-exact="${esc(query)}">Use exact username "${esc(query)}"</button>
       </div>
@@ -1063,11 +1017,7 @@
   }
 
   function hideUsernameSuggest() {
-    clearTimeout(state.suggest.timer);
-    state.suggest.seq++;
     state.suggest.focused = false;
-    state.suggest.controller?.abort();
-    state.suggest.controller = null;
     state.suggest.items = [];
     state.suggest.activeIndex = -1;
     state.suggest.query = "";
@@ -4775,10 +4725,10 @@
     const input = $(selector);
     if (!input) return;
     input.addEventListener("focus", (e) => {
-      scheduleUsernameSuggest(e.target.value, field);
+      updateUsernameSuggestions(e.target.value, field);
     });
     input.addEventListener("input", (e) => {
-      scheduleUsernameSuggest(e.target.value, field);
+      updateUsernameSuggestions(e.target.value, field);
     });
     input.addEventListener("keydown", (e) => {
       const config = suggestConfig(field);

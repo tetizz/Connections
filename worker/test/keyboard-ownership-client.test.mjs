@@ -9,7 +9,7 @@ function section(start, end) {
   return source.slice(a, b);
 }
 function fixture() {
-  const document = { activeElement: null }, elements = new Map(), suggestions = [], profiles = [];
+  const document = { activeElement: null }, elements = new Map(), assetRequests = [], profiles = [];
   function element() {
     const attrs = new Map();
     return { hidden: true, value: '', style: {}, children: [], isConnected: true,
@@ -42,46 +42,55 @@ function fixture() {
   const $ = selector => { if (!elements.has(selector)) elements.set(selector, element()); return elements.get(selector); };
   document.querySelector = $;
   const state = { players: { alice: { username: 'alice' }, albert: { username: 'albert' } },
-    suggest: { focused: true, field: 'start', seq: 0, items: [], activeIndex: -1 }, profilePopoverToken: 0 };
-  const context = vm.createContext({ state, $, document, AbortController, console,
+    suggest: { focused: true, field: 'start', items: [], activeIndex: -1 }, profilePopoverToken: 0 };
+  const context = vm.createContext({ state, $, document, console, DATA_BASE: '/data/',
     window: { innerWidth: 1200, innerHeight: 900 }, SUGGEST_MIN_CHARS: 2, SUGGEST_LIMIT: 8,
     cleanUsernameInput: x => String(x || '').trim().toLowerCase(), isBlockedUsername: () => false,
     countryCode: String, esc: String, countryFlagIcon: () => '',
-    setTimeout() {}, clearTimeout() {},
-    fetchUsernameSuggestions: (_query, signal) => new Promise((resolve, reject) => suggestions.push({ resolve, reject, signal })),
+    fetch: url => new Promise(resolve => assetRequests.push({ url, resolve })),
     fetchProfile: () => new Promise(resolve => profiles.push(resolve)),
     renderProfileStats: () => '', renderProfileRecentGames: () => '', flagIcon: () => '', plainNumber: String,
   });
-  vm.runInContext(section('  function suggestConfig(', '  async function fetchUsernameSuggestions(') +
-    section('  function localUsernameSuggestions(', '  function countryFlagIcon(') +
+  vm.runInContext(section('  async function loadPlayerMetadata(', '  function renderShowcaseTabs(') +
+    section('  function suggestConfig(', '  function countryFlagIcon(') +
     section('  function renderProfilePopover(', '  function formatProfileDate('), context);
   $('#search-start').value = 'al';
-  return { context, state, $, document, suggestions, profiles };
+  return { context, state, $, document, assetRequests, profiles };
 }
 
-for (const outcome of ['remote success', 'abort rejection']) {
-  test(`Escape-style hide remains closed after pending suggestion ${outcome}`, async () => {
-    const f = fixture();
-    f.context.renderUsernameSuggest('al', [{ username: 'alice' }]);
-    const loading = f.context.loadUsernameSuggestions('al');
-    f.context.hideUsernameSuggest();
-    assert.equal(f.$('#username-suggest').hidden, true);
-    if (outcome === 'remote success') f.suggestions[0].resolve([{ username: 'alex' }]);
-    else f.suggestions[0].reject(Object.assign(Error('aborted'), { name: 'AbortError' }));
-    await loading;
-    assert.equal(f.$('#username-suggest').hidden, true, 'Late completion must not reopen dismissed suggestions');
-    assert.equal(f.$('#search-start').getAttribute('aria-expanded'), 'false');
-  });
-}
-
-test('ArrowDown local username remains selected when remote results reorder it', async () => {
+test('typing in either field uses loaded players only and keeps the exact username option', () => {
   const f = fixture();
-  f.context.renderUsernameSuggest('al', [{ username: 'alice' }, { username: 'albert' }]);
-  const loading = f.context.loadUsernameSuggestions('al');
+  f.context.updateUsernameSuggestions('al', 'start');
+  assert.match(f.$('#username-suggest').innerHTML, /data-username="alice"/);
+  assert.equal(f.state.suggest.activeIndex, -1);
+  f.context.updateUsernameSuggestions('unknown', 'target');
+  assert.match(f.$('#target-suggest').innerHTML, /data-exact="unknown"/);
+  assert.equal(f.$('#username-suggest').hidden, true);
+  assert.equal(f.assetRequests.length, 0);
+});
+
+test('bundled players arriving late do not reopen dismissed suggestions', async () => {
+  const f = fixture();
+  const loading = f.context.loadPlayerMetadata();
+  f.context.updateUsernameSuggestions('al');
+  f.context.hideUsernameSuggest();
+  assert.deepEqual(f.assetRequests.map(request => request.url), ['/data/players.json']);
+  f.assetRequests[0].resolve({ ok: true, json: async () => ({ alex: { username: 'alex' } }) });
+  await loading;
+  assert.equal(f.$('#username-suggest').hidden, true);
+  assert.equal(f.$('#search-start').getAttribute('aria-expanded'), 'false');
+});
+
+test('ArrowDown choice stays selected when bundled players arrive and change the ordering', async () => {
+  const f = fixture();
+  const loading = f.context.loadPlayerMetadata();
+  f.context.updateUsernameSuggestions('al');
+  f.context.moveUsernameSuggest(1);
   f.context.moveUsernameSuggest(1);
   assert.equal(f.state.suggest.items[f.state.suggest.activeIndex].username, 'alice');
-  f.suggestions[0].resolve([{ username: 'alex' }, { username: 'alice' }]);
+  f.assetRequests[0].resolve({ ok: true, json: async () => ({ alan: { username: 'alan' } }) });
   await loading;
+  assert.ok(f.state.suggest.items.some(item => item.username === 'alan'));
   assert.equal(f.state.suggest.items[f.state.suggest.activeIndex]?.username, 'alice');
   assert.equal(f.$('#search-start').getAttribute('aria-activedescendant'), `username-suggest-option-start-${f.state.suggest.activeIndex}`);
 });
@@ -97,7 +106,7 @@ for (const change of ['query', 'field', 'missing username']) {
     f.state.suggest.field = field;
     f.$(field === 'target' ? '#search-target' : '#search-start').value = query;
     const items = change === 'missing username' ? [{ username: 'alex' }] : [{ username: 'alice' }];
-    f.context.renderUsernameSuggest(query, items, {}, field);
+    f.context.renderUsernameSuggest(query, items, field);
     assert.equal(f.state.suggest.activeIndex, -1, 'Only an explicit arrow choice for the same query and field can persist');
     assert.equal(f.$(field === 'target' ? '#search-target' : '#search-start').getAttribute('aria-activedescendant'), null);
   });

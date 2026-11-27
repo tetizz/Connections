@@ -326,7 +326,7 @@ test('unreadable, unsupported and malformed finished snapshots preserve valid le
   }
 });
 
-test('failed and expired snapshots permit a new active search using the same client id', async t => {
+test('failed and expired snapshots permit an explicit new search using the same client id', async t => {
   const f = fixture(t);
   for (const status of ['failed', 'expired']) {
     const values = new Map();
@@ -339,7 +339,7 @@ test('failed and expired snapshots permit a new active search using the same cli
     await api.writePublicSearchJob(env, prior);
     const response = await worker.fetch(new Request('https://worker.test/search/start', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({searchId: f.job.id, start: 'different', target: 'omega', range: 'all'}),
+      body: JSON.stringify({searchId: f.job.id, start: 'different', target: 'omega', range: 'all', restartGeneration: prior.generation ?? null}),
     }), env);
     assert.equal(response.status, 202);
     assert.ok([...values.keys()].every(key => !key.startsWith('search:public-finished:')),

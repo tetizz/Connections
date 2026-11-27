@@ -762,9 +762,11 @@
         // Save the idempotency key before the server can accept this start.
         // A reload after an unanswered POST must reuse the same search.
         options.onUpdate?.({ ...result, status: "queued" });
+        const restart = job?.id === id && ["failed", "expired"].includes(job.status)
+          ? { restartGeneration: generation ?? null } : {};
         const { data } = await fetchJsonWithRetry(`${remoteBase}/search/start`, {
           method: "POST", headers: { "Content-Type": "application/json", "Accept": "application/json" },
-          body: JSON.stringify({ start, target, range: "all", searchId: id }),
+          body: JSON.stringify({ start, target, range: "all", searchId: id, ...restart }),
         }, { attempts: 3, timeoutMs: 12000, stopOnRateLimit: true });
         job = validate(data?.job, null, true);
       } else validate(job);

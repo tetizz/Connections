@@ -77,7 +77,7 @@ https://tetizz-connections-api.pages.dev
 Endpoints:
 
 - `GET /games?key=username:recent:N` checks KV first, then fetches public Chess.com archives on a miss and stores sanitized game rows for seven days.
-- `POST /search/start` starts a full-history backend search and returns its persistent job ID. A cached verified route may accompany a queued/running job as a provisional incumbent.
+- `POST /search/start` starts a full-history backend search and returns its persistent job ID. Repeating `searchId` returns its saved attempt. To explicitly restart a failed or expired attempt using that ID, pass its `generation` as `restartGeneration`, or `null` for a legacy attempt without a generation. A cached verified route may accompany a queued/running job as a provisional incumbent.
 - `GET /search/job?id=...` returns live progress or the finished chain. Pass the optional `generation` from the start response to keep a resumed poll bound to that attempt.
 - `GET|POST /search/warm` refreshes common target/profile/game caches only with `CACHE_WARMING_ENABLED=true` and a valid owner code. Warming is disabled by default and deployment installs no recurring warm schedule. Status and graph inspection remain available through `?status=1` and `?graph=1`.
 - `GET /profile?username=...` returns Chess.com profile details, ratings, and recent public games.

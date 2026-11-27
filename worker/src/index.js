@@ -291,6 +291,7 @@ export class SearchJobObject {
   async startJob(requested, previous) {
     const saved = await this.jobTransaction(async storage => {
       const current = liveStoredSearchJob(await storage.get("job"));
+      if (previous && !current) return null;
       if (current && (generationMatches(current, requested.generation) || !restartableSearch(current) || !previous ||
           previous.status !== current.status || previous.createdAt !== current.createdAt ||
           !generationMatches(current, previous.generation))) return current;
@@ -673,11 +674,21 @@ async function handleSearchStart(request, env, ctx) {
   const start = cleanUsername(body?.start);
   const target = cleanUsername(body?.target);
   const range = cleanRange(body?.range) || "auto";
-  const id = cleanAnalyticsId(body?.searchId || body?.jobId || body?.id) || crypto.randomUUID();
+  const requestId = cleanAnalyticsId(body?.searchId || body?.jobId || body?.id);
+  const restartRequested = Object.hasOwn(body ?? {}, "restartGeneration");
+  const restartGeneration = body?.restartGeneration;
+  if (restartRequested && (!requestId || (restartGeneration !== null && !validSearchGeneration(restartGeneration)))) {
+    return json({ error: "invalid restart attempt" }, 400, "no-store");
+  }
+  const id = requestId || crypto.randomUUID();
   if (!start || !target || start === target) return json({ error: "missing fields" }, 400);
 
   const existing = await readSearchJob(env, id);
-  if (existing && !restartableSearch(existing)) {
+  if (restartRequested && !existing) return json({ error: "The search attempt to restart is no longer available." }, 409, "no-store");
+  const mayRestart = restartRequested && restartableSearch(existing) && generationMatches(existing, restartGeneration);
+  // Retrying a start acknowledges the saved attempt, even after it fails. Only
+  // a deliberate request naming the failed attempt can admit another generation.
+  if (existing && !mayRestart) {
     if (existing.start !== start || existing.target !== target || existing.range !== range) {
       return json({
         error: "search id already belongs to a different player pair",

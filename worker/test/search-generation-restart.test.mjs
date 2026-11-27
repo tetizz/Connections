@@ -73,22 +73,22 @@ async function fixture(t, status = 'failed', control = {}) {
   await storage.put('full-bfs:v1:meta', oldFrontier);
   await storage.put(`full-bfs:v1:${oldGeneration}:meta`, oldFrontier);
   const object = new SearchJobObject({storage}, {});
-  const cached = new Map();
+  const cached = new Map(), writes = [];
   const env = {
     GAMES_CACHE: {
       async get(key) { return cached.has(key) ? JSON.parse(cached.get(key)) : null; },
-      async put(key, value) { cached.set(key, String(value)); },
+      async put(key, value) { writes.push(key); cached.set(key, String(value)); },
       async delete(key) { cached.delete(key); },
       async list() { return {keys: [], list_complete: true}; },
     },
     __SEARCH_JOB_LOCAL: {id: old.id, object},
   };
   return {
-    now, storage, object, old, env, calls: () => providerCalls,
-    async start() {
+    now, storage, object, old, env, writes, calls: () => providerCalls,
+    async start(fields = {}) {
       const response = await worker.fetch(new Request('https://worker.test/search/start', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({searchId: old.id, start: 'alpha', target: 'omega', range: 'all'}),
+        body: JSON.stringify({searchId: old.id, start: 'alpha', target: 'omega', range: 'all', ...fields}),
       }), env);
       return {response, body: await response.json()};
     },
@@ -96,9 +96,22 @@ async function fixture(t, status = 'failed', control = {}) {
 }
 
 for (const status of ['failed', 'expired']) {
+  test(`retrying an ordinary start reuses its saved ${status} generation and consumes no extra writes`, async t => {
+    const f = await fixture(t, status);
+    const original = await f.object.readJob();
+    const {response, body} = await f.start();
+    assert.equal(response.status, 200);
+    assert.equal(body.reused, true);
+    assert.equal(body.job.status, status);
+    assert.equal(body.job.generation, oldGeneration);
+    assert.deepEqual(await f.object.readJob(), original);
+    assert.deepEqual(f.writes, []);
+    assert.equal(f.calls(), 0);
+  });
+
   test(`a deliberate ${status} same-ID restart has fresh generation, limits and frontier`, async t => {
     const f = await fixture(t, status);
-    const {response, body} = await f.start();
+    const {response, body} = await f.start({restartGeneration: oldGeneration});
     assert.equal(response.status, 202);
     const job = await f.object.readJob();
     assert.equal(job.status, 'queued');
@@ -143,7 +156,7 @@ test('an expired-job alarm clears storage and permits a fresh start', async t =>
 
 test('late native writes, claims and updates from a previous generation cannot alter a restart', async t => {
   const f = await fixture(t);
-  await f.start();
+  await f.start({restartGeneration: oldGeneration});
   const current = await f.object.readJob();
   assert.match(current.generation, uuid);
   for (const [action, payload] of [
@@ -162,7 +175,7 @@ test('late native writes, claims and updates from a previous generation cannot a
 
 test('overlapping same-ID starts admit one generation and reuse it for the other caller', async t => {
   const f = await fixture(t);
-  const outcomes = await Promise.all([f.start(), f.start()]);
+  const outcomes = await Promise.all([f.start({restartGeneration: oldGeneration}), f.start({restartGeneration: oldGeneration})]);
   assert.deepEqual(outcomes.map(result => result.response.status).sort(), [200, 202]);
   assert.equal(outcomes.filter(result => result.body.reused === true).length, 1);
   const saved = await f.object.readJob();
@@ -178,7 +191,7 @@ test('overlapping same-ID starts admit one generation and reuse it for the other
 
 test('a claim whose generation becomes terminal before its transaction cannot reactivate it', async t => {
   const f = await fixture(t);
-  await f.start();
+  await f.start({restartGeneration: oldGeneration});
   const queued = await f.object.readJob();
   const terminal = {...queued, status: 'failed', progress: 'failed before the claim committed'};
   const transaction = f.storage.transaction.bind(f.storage);
@@ -199,7 +212,7 @@ test('a claim whose generation becomes terminal before its transaction cannot re
 
 test('generation-pinned polling returns only the current native attempt', async t => {
   const f = await fixture(t);
-  await f.start();
+  await f.start({restartGeneration: oldGeneration});
   const current = await f.object.readJob();
   await f.storage.put('job', {...current, processingUntil: f.now + 30_000});
   const read = generation => worker.fetch(new Request(
@@ -213,6 +226,48 @@ test('generation-pinned polling returns only the current native attempt', async 
   };
   const stale = await read(oldGeneration);
   assert.equal(stale.status, 409);
+  assert.equal(f.calls(), 0);
+});
+
+test('retrying a deliberate restart cannot restart its replacement even after it fails', async t => {
+  const f = await fixture(t);
+  const intent = {restartGeneration: oldGeneration};
+  assert.equal((await f.start(intent)).response.status, 202);
+  const replacement = {...await f.object.readJob(), status: 'failed'};
+  await f.storage.put('job', replacement);
+  f.writes.length = 0;
+  const {response, body} = await f.start(intent);
+  assert.equal(response.status, 200);
+  assert.equal(body.reused, true);
+  assert.equal(body.job.generation, replacement.generation);
+  assert.deepEqual(await f.object.readJob(), replacement);
+  assert.deepEqual(f.writes, []);
+  assert.equal(f.calls(), 0);
+});
+
+test('malformed restart admission and a conflicting ordinary replay leave saved work untouched', async t => {
+  const f = await fixture(t);
+  const original = await f.object.readJob();
+  for (const fields of [{restartGeneration: false}, {restartGeneration: ''}, {restartGeneration: oldGeneration, searchId: ''}]) {
+    assert.equal((await f.start(fields)).response.status, 400);
+  }
+  assert.equal((await f.start({start: 'other'})).response.status, 409);
+  assert.deepEqual(await f.object.readJob(), original);
+  assert.deepEqual(f.writes, []);
+  assert.equal(f.calls(), 0);
+});
+
+test('an explicit restart cannot recreate a predecessor that has already expired from storage', async t => {
+  const f = await fixture(t);
+  const applyAction = f.object.applyAction.bind(f.object);
+  f.env.__SEARCH_JOB_LOCAL.object = {async applyAction(action, body) {
+    if (action === 'start') await f.storage.delete('job');
+    return applyAction(action, body);
+  }};
+  assert.equal((await f.start({restartGeneration: oldGeneration})).response.status, 503);
+  assert.equal(await f.object.readJob(), null);
+  assert.equal((await f.start({restartGeneration: oldGeneration})).response.status, 409);
+  assert.equal(await f.object.readJob(), null);
   assert.equal(f.calls(), 0);
 });
 

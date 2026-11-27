@@ -162,6 +162,7 @@ test('a deliberate top-player restart adopts its newly acknowledged generation',
   const result = await f.context.traceTopCandidate('alpha', {username: 'omega'}, 1, {existing: {job: job(firstGeneration, 'failed')}});
   assert.equal(result.status, 'found');
   assert.equal(result.job.generation, secondGeneration);
+  assert.equal(JSON.parse(f.requests[0].options.body).restartGeneration, firstGeneration);
   assert.equal(new URL(f.requests[1].url).searchParams.get('generation'), secondGeneration);
 });
 

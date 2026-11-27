@@ -6,6 +6,7 @@ import { bindVerifiedJobSubmission } from './verified-job-submit.js';
 import { pagedSearchAction } from './paged-search.js';
 import { shareArchiveFetch } from './shared-archive-fetch.js';
 import { boundSearchRun, SEARCH_MAX_LIFETIME_MS, SEARCH_MAX_NO_PROGRESS_ATTEMPTS } from './search-run-control.js';
+import bundledPlayers from '../../site/data/players.json' with {type: 'json'};
 
 /**
  * Chess Connections Cloudflare Worker
@@ -69,7 +70,6 @@ function partialProfile(profile) {
 const KV_RETENTION_SECONDS = 30 * 24 * 60 * 60;
 const MAX_LEADERBOARD_ENTRIES = 1000;
 const MAX_SUGGESTIONS = 10;
-const TITLED_GROUPS = ["GM", "IM", "FM", "NM", "WGM", "WIM", "WFM", "CM", "WCM"];
 const ARCHIVE_CONCURRENCY = 1;
 const SUBMIT_WINDOW_SECONDS = 60;
 const MAX_SUBMITS_PER_WINDOW = 30;
@@ -411,7 +411,7 @@ async function dispatchRequest(request, env, ctx, metrics) {
     }
 
     if (url.pathname === "/suggest" && request.method === "GET") {
-      return handleSuggest(url, env);
+      return handleSuggest(url);
     }
 
     if (url.pathname === "/search/start" && request.method === "POST") {
@@ -451,7 +451,8 @@ async function dispatchRequest(request, env, ctx, metrics) {
 export default {
   async fetch(request, env, ctx) {
     const enabled=env?.PERFORMANCE_METRICS === "true" || env?.PERFORMANCE_METRICS === true;
-    const metrics = enabled ? createPerformanceMetrics(env, requestDimensions(request)) : null;
+    const dimensions = enabled ? requestDimensions(request) : null;
+    const metrics = dimensions && dimensions.route !== '/suggest' ? createPerformanceMetrics(env, dimensions) : null;
     try {
       const result = await dispatchRequest(request, env, ctx, metrics);
       metrics?.finish(result.status);
@@ -629,7 +630,7 @@ async function handleProfile(url, env, metrics = null) {
   }
 }
 
-async function handleSuggest(url, env) {
+function handleSuggest(url) {
   const query = cleanPartialUsername(url.searchParams.get("query"));
   const parsedLimit = parseInt(url.searchParams.get("limit") || "6", 10);
   const limit = Math.max(1, Math.min(MAX_SUGGESTIONS, Number.isFinite(parsedLimit) ? parsedLimit : 6));
@@ -638,8 +639,8 @@ async function handleSuggest(url, env) {
   }
 
   const seen = new Map();
-  const add = (profile, source = "cloudflare") => {
-    const suggestion = suggestionShape(profile, source);
+  const add = profile => {
+    const suggestion = suggestionShape(profile);
     if (isBlockedUsername(suggestion?.username)) return;
     if (!suggestion || !matchesSuggestion(suggestion, query)) return;
     const existing = seen.get(suggestion.username);
@@ -648,34 +649,9 @@ async function handleSuggest(url, env) {
     }
   };
 
-  const entries = normalizeEntries(await env.GAMES_CACHE.get("leaderboard:entries", "json") || []);
-  for (const entry of entries) {
-    for (const username of entry.path || []) {
-      if (seen.size >= limit * 3) break;
-      if (username.includes(query)) add({ username }, "recent chain");
-    }
-  }
-
-  await addProfilesFromKV(env, query, seen, limit * 3);
-  await addLeaderboardSuggestions(query, seen, limit * 3, env);
-  await addTitledSuggestions(env, query, seen, limit * 4);
-
-  const missingProfiles = [...seen.values()]
-    .filter((item) => !item.avatar && !item.name && !item.profileComplete)
-    .slice(0, limit);
-  await runThrottled(missingProfiles.map((item) => async () => {
-    const profile = await readOrFetchProfile(env, item.username);
-    if (profile) add(profile, item.source || "cloudflare");
-  }), 2);
-
-  if (query.length >= 3 && !seen.has(query)) {
-    const exact = await readOrFetchProfile(env, query);
-    if (exact && !isBlockedUsername(query)) add(exact, "exact match");
-  }
+  for (const profile of Object.values(bundledPlayers)) add(profile);
 
   const suggestions = [...seen.values()]
-    .filter((item) => matchesSuggestion(item, query))
-    .filter((item) => !isBlockedUsername(item.username))
     .sort((a, b) => suggestionScore(b, query) - suggestionScore(a, query) || a.username.localeCompare(b.username))
     .slice(0, limit);
 
@@ -6430,7 +6406,7 @@ function gameStatShape(stat) {
   };
 }
 
-function suggestionShape(data, source = "cloudflare") {
+function suggestionShape(data) {
   const username = cleanUsername(data?.username);
   if (!username) return null;
   return {
@@ -6469,91 +6445,6 @@ async function readOrFetchProfile(env, username, options = {}) {
 async function readCachedProfile(env, username) {
   const cached = await env.GAMES_CACHE.get(`profile:${username}`, { type: "json", cacheTtl: 60 });
   return cached?.profile && typeof cached.profile === "object" ? cached.profile : null;
-}
-
-async function addProfilesFromKV(env, query, seen, maxCandidates) {
-  let cursor;
-  let pages = 0;
-  do {
-    const listed = await env.GAMES_CACHE.list({ prefix: "profile:", limit: 1000, cursor });
-    for (const key of listed.keys || []) {
-      const username = cleanUsername(key.name.replace(/^profile:/, ""));
-      if (!username || !username.includes(query)) continue;
-      const profile = await readCachedProfile(env, username);
-      if (isBlockedUsername(username)) continue;
-      seen.set(username, suggestionShape(profile || { username }, "cloudflare cache"));
-      if (seen.size >= maxCandidates) return;
-    }
-    cursor = listed.cursor;
-    pages++;
-  } while (cursor && pages < 3 && seen.size < maxCandidates);
-}
-
-async function addLeaderboardSuggestions(query, seen, maxCandidates, env = null) {
-  if (seen.size >= maxCandidates) return;
-  try {
-    const data = await fetchJSON("https://api.chess.com/pub/leaderboards", { cooldownKV: env?.GAMES_CACHE });
-    const groups = [
-      ["live_rapid", "Rapid leaderboard"],
-      ["live_blitz", "Blitz leaderboard"],
-      ["live_bullet", "Bullet leaderboard"],
-    ];
-    for (const [key, source] of groups) {
-      const rows = Array.isArray(data?.[key]) ? data[key] : [];
-      for (const row of rows.slice(0, 25)) {
-        if (isBlockedUsername(row.username)) continue;
-        const item = suggestionShape({
-          username: row.username,
-          name: row.name,
-          title: row.title,
-          avatar: row.avatar,
-          url: row.url,
-          score: row.score,
-          rank: row.rank,
-        }, source);
-        if (!item || isBlockedUsername(item.username) || !matchesSuggestion(item, query)) continue;
-        seen.set(item.username, item);
-        if (seen.size >= maxCandidates) return;
-      }
-    }
-  } catch {
-    // Suggestions are best-effort; cached/profile matches still work.
-  }
-}
-
-async function addTitledSuggestions(env, query, seen, maxCandidates) {
-  if (seen.size >= maxCandidates) return;
-  for (const title of TITLED_GROUPS) {
-    const players = await readTitledPlayers(env, title);
-    for (const username of players) {
-      const key = cleanUsername(username);
-      if (!key || isBlockedUsername(key) || !key.includes(query) || seen.has(key)) continue;
-      const item = suggestionShape({ username: key, title }, "");
-      if (item) seen.set(item.username, item);
-      if (seen.size >= maxCandidates) return;
-    }
-  }
-}
-
-async function readTitledPlayers(env, title) {
-  const key = `titled:${title.toLowerCase()}`;
-  try {
-    const cached = await env.GAMES_CACHE.get(key, { type: "json", cacheTtl: 300 });
-    if (Array.isArray(cached?.players)) return cached.players;
-  } catch {
-    // Continue to live fetch.
-  }
-  try {
-    const data = await fetchJSON(`https://api.chess.com/pub/titled/${title}`, { cooldownKV: env.GAMES_CACHE });
-    const players = Array.isArray(data?.players) ? data.players.map(cleanUsername).filter(Boolean) : [];
-    await env.GAMES_CACHE.put(key, JSON.stringify({ ts: Date.now(), players }), {
-      expirationTtl: KV_RETENTION_SECONDS,
-      metadata: { title, type: "titled" },
-    });
-    return players;
-  } catch {
-    return [];
-  }
 }
 
 function matchesSuggestion(item, query) {

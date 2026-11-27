@@ -534,11 +534,12 @@ async function handleGames(url, env, metrics = null) {
 }
 
 async function handleLeaderboard(url, env) {
-  const limit = Math.min(parseInt(url.searchParams.get("limit") || "50", 10), 200);
+  const parsedLimit = parseInt(url.searchParams.get("limit") || "50", 10);
+  const limit = Math.max(0, Math.min(Number.isFinite(parsedLimit) ? parsedLimit : 50, 200));
   const category = cleanLeaderboardCategory(url.searchParams.get("category"));
   const [rawChains, rawEvents] = await Promise.all([
     env.GAMES_CACHE.get("leaderboard:entries", "json"),
-    env.GAMES_CACHE.get(ANALYTICS_EVENTS_KEY, "json"),
+    category === "connectors" ? [] : env.GAMES_CACHE.get(ANALYTICS_EVENTS_KEY, "json"),
   ]);
   const chains = normalizeEntries(rawChains || []);
   const events = normalizeAnalyticsEvents(rawEvents || []);

@@ -14,6 +14,7 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
 
 function fixture(transport) {
   const elements = new Map();
+  let intersection;
   const element = id => {
     if (!elements.has(id)) elements.set(id, {
       innerHTML: "", textContent: "", attributes: {}, listeners: {},
@@ -25,12 +26,17 @@ function fixture(transport) {
   };
   const context = vm.createContext({
     window: { CONNECTIONS_CACHE_API: "https://leaderboard.test" },
-    document: { getElementById: element, querySelectorAll: () => [] },
+    document: { getElementById: element, querySelector: element, querySelectorAll: () => [] },
+    IntersectionObserver: class {
+      constructor(callback) { intersection = callback; }
+      observe() {}
+      disconnect() { intersection = undefined; }
+    },
     fetch: transport, URL, Date, AbortController, setTimeout, clearTimeout,
     console: { debug() {} },
   });
   vm.runInContext(source, context, { filename: "actual-leaderboard.js" });
-  return { leaderboard: context.window.Leaderboard, element };
+  return { leaderboard: context.window.Leaderboard, element, reachLeaderboard: () => intersection([{ isIntersecting: true }]) };
 }
 
 test("the last selected leaderboard category owns rows, heading and busy state", async () => {
@@ -51,36 +57,29 @@ test("the last selected leaderboard category owns rows, heading and busy state",
   assert.equal(f.element("leaderboard-list").attributes["aria-busy"], "false");
 });
 
-test("leaderboard rows appear before optional profile requests finish", async () => {
-  const profile = deferred();
-  const f = fixture(url => String(url).includes("/profile?") ? profile.promise :
-    Promise.resolve(response({ category: "connectors", entries: [{ username: "alpha", count: 2, ts: Date.now() }] })));
-  const loaded = f.leaderboard.load();
-  try {
-    await settle();
-    assert.match(f.element("leaderboard-list").innerHTML, /class="lb-row/);
-    assert.equal(f.element("leaderboard-list").attributes["aria-busy"], "false");
-  } finally {
-    profile.resolve(response({ profile: { username: "alpha", name: "Alpha Profile" } }));
-    await loaded; await settle();
-  }
-  assert.match(f.element("leaderboard-list").innerHTML, /Alpha Profile/);
-});
-
-test("a late profile response cannot replace a newly selected category", async () => {
-  const profile = deferred();
-  const f = fixture(url => {
+test("viewing leaderboard rows makes one request and profile buttons remain available", async () => {
+  const paths = [];
+  const f = fixture(async url => {
     const parsed = new URL(url);
-    if (parsed.pathname === "/profile") return profile.promise;
-    const recent = parsed.searchParams.get("category") === "recent";
-    return Promise.resolve(response({ category: recent ? "recent" : "connectors", entries: recent ? [] : [{ username: "old-player", count: 2, ts: Date.now() }] }));
+    paths.push(parsed.pathname);
+    if (parsed.pathname === "/profile") return response({ profile: { username: "unexpected-prefetch" } });
+    const category = parsed.searchParams.get("category");
+    return response({ category, entries: [
+      { username: "alpha", count: 2, ts: Date.now() },
+      { username: "beta", count: 1, ts: Date.now() },
+    ] });
   });
-  const older = f.leaderboard.load("connectors"); await settle();
+  f.leaderboard.init(username => username === "alpha" ? { name: "Alpha Profile", title: "GM" } : null);
+  assert.deepEqual(paths, []);
+  f.reachLeaderboard();
+  await settle();
+  assert.deepEqual(paths, ["/leaderboard"], "passive viewing must not request any profiles");
+  assert.match(f.element("leaderboard-list").innerHTML, /data-profile-trigger data-profile-user="alpha"/);
+  assert.match(f.element("leaderboard-list").innerHTML, /GM<\/span>Alpha Profile/);
+  assert.match(f.element("leaderboard-list").innerHTML, /class="lb-path">beta<\/div>/);
+  assert.equal(f.element("leaderboard-list").attributes["aria-busy"], "false");
   await f.leaderboard.load("recent");
-  profile.resolve(response({ profile: { username: "old-player", name: "Old Profile" } }));
-  await older; await settle();
-  assert.match(f.element("leaderboard-list").innerHTML, /No recent discoveries yet/);
-  assert.doesNotMatch(f.element("leaderboard-list").innerHTML, /Old Profile/);
+  assert.deepEqual(paths, ["/leaderboard", "/leaderboard"], "category changes must not request any profiles");
 });
 
 test("a failed leaderboard request offers a retry without claiming deployment is missing", async () => {

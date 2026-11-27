@@ -15,7 +15,7 @@ window.Leaderboard = (() => {
   let tabsWired = false;
   let initialLoadObserver = null;
   let loadGeneration = 0;
-  let profileController = null;
+  let knownProfile = () => null;
 
   /** Submit a found chain and report whether the server accepted it. */
   async function submit(start, target, length, path, hops = [], range = "auto", serverSearchId = undefined) {
@@ -42,8 +42,6 @@ window.Leaderboard = (() => {
     initialLoadObserver?.disconnect();
     initialLoadObserver = null;
     const generation = ++loadGeneration;
-    profileController?.abort();
-    profileController = null;
     activeCategory = category || "connectors";
     wireTabs();
     setActiveTab(activeCategory);
@@ -63,7 +61,7 @@ window.Leaderboard = (() => {
       if (generation !== loadGeneration) return;
       activeCategory = returnedCategory || activeCategory;
       setActiveTab(activeCategory);
-      render(el, entries, activeCategory, generation);
+      render(el, entries, activeCategory);
     } catch (e) {
       if (generation !== loadGeneration) return;
       el.innerHTML =
@@ -74,7 +72,7 @@ window.Leaderboard = (() => {
     }
   }
 
-  function render(el, entries, category, generation) {
+  function render(el, entries, category) {
     if (!entries || entries.length === 0) {
       el.innerHTML =
         `<div class="lb-empty" role="status">No ${esc(categoryLabel(category).toLowerCase())} yet.</div>`;
@@ -89,28 +87,10 @@ window.Leaderboard = (() => {
         `<div class="lb-empty" role="status">No ${esc(categoryLabel(category).toLowerCase())} yet.</div>`;
       return;
     }
-    renderRows(el, top, new Map(), category);
-    const controller = new AbortController();
-    profileController = controller;
-    const timeout = setTimeout(() => controller.abort(), 5000);
-    loadProfiles([...new Set(top.map(entry => entry.username))], controller.signal)
-      .then(profiles => {
-        if (generation !== loadGeneration || controller.signal.aborted) return;
-        renderRows(el, top, profiles, category);
-      })
-      .finally(() => {
-        clearTimeout(timeout);
-        if (profileController === controller) profileController = null;
-      });
-  }
-
-  function renderRows(el, top, profiles, category) {
-    const focusedRow = el.contains(document.activeElement)
-      ? document.activeElement.closest("button[data-profile-user]")
-      : null;
-    const focusedUsername = focusedRow?.getAttribute("data-profile-user");
+    // A row opens the regular profile popover on demand. Viewing the ranking
+    // only uses metadata the page already has, with a handle as the fallback.
     el.innerHTML = top.map((e, i) => {
-      const profile = profiles.get(e.username) || {};
+      const profile = knownProfile(e.username) || {};
       const rankClass = i === 0 ? " is-gold" : i === 1 ? " is-silver" : i === 2 ? " is-bronze" : "";
       const title = profile.title ? `<span class="lb-title">${esc(profile.title)}</span>` : "";
       const avatar = profile.avatar
@@ -136,11 +116,6 @@ window.Leaderboard = (() => {
           </div>
         </button>`;
     }).join("");
-    if (focusedUsername) {
-      [...el.querySelectorAll("button[data-profile-user]")]
-        .find(row => row.getAttribute("data-profile-user") === focusedUsername)
-        ?.focus({ preventScroll: true });
-    }
   }
 
   function wireTabs() {
@@ -172,7 +147,8 @@ window.Leaderboard = (() => {
     });
   }
 
-  function init() {
+  function init(findProfile = () => null) {
+    knownProfile = findProfile;
     wireTabs();
     setActiveTab(activeCategory);
     const section = document.querySelector(".leaderboard-section");
@@ -301,28 +277,6 @@ window.Leaderboard = (() => {
         (Array.isArray(example?.path) && example.path.some(isBlockedUsername)));
     }
     return false;
-  }
-
-  async function loadProfiles(usernames, signal) {
-    const profiles = new Map();
-    let cursor = 0;
-    const worker = async () => {
-      while (cursor < usernames.length && !signal.aborted) {
-        const username = usernames[cursor++];
-        try {
-          const res = await fetch(`${WORKER_URL}/profile?username=${encodeURIComponent(username)}`, {
-            headers: { "Accept": "application/json" }, signal,
-          });
-          if (!res.ok) throw new Error("HTTP " + res.status);
-          const data = await res.json();
-          profiles.set(username, data.profile || { username, url: `https://www.chess.com/member/${username}` });
-        } catch {
-          profiles.set(username, { username, url: `https://www.chess.com/member/${username}` });
-        }
-      }
-    };
-    await Promise.all(Array.from({ length: Math.min(3, usernames.length) }, worker));
-    return profiles;
   }
 
   function timeAgo(ts) {

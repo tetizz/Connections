@@ -178,17 +178,41 @@ test('a simulated cross-invocation controller ownership boundary safely declines
   }
 });
 
-test('actual leaderboard handler overlaps independent delayed KV reads without changing its response', {concurrency: false}, async t => {
+test('recent leaderboard overlaps the two KV reads it needs', {concurrency: false}, async t => {
   const clock = new Clock(t), kv = new KV(clock, 40), p = provider(t, clock);
-  const request = () => new Request('https://worker.test/leaderboard?category=connectors');
+  const request = () => new Request('https://worker.test/leaderboard?category=recent');
   const result = await clock.value(async () => {const response = await worker.fetch(request(), {GAMES_CACHE: kv}); return {status: response.status, cache: response.headers.get('Cache-Control'), body: await response.json()};});
   assert.equal(result.elapsedMs, 40); assert.equal(kv.peak, 2);
   assert.deepEqual(kv.reads.map(row => row.key), ['leaderboard:entries', 'analytics:events']);
   assert.equal(kv.reads[0].at, kv.reads[1].at);
-  assert.deepEqual(result.value, {status: 200, cache: 'no-store', body: {category: 'connectors', entries: [], total: 0, chainTotal: 0}});
+  assert.deepEqual(result.value, {status: 200, cache: 'no-store', body: {category: 'recent', entries: [], total: 0, chainTotal: 0}});
   const serial = await clock.value(async () => {await kv.get('leaderboard:entries', 'json'); await kv.get('analytics:events', 'json');});
   assert.equal(serial.elapsedMs, 80); assert.equal(p.calls.length, 0);
   report(t, 'leaderboard-independent-kv-overlap', {handlerMs: result.elapsedMs, serialReadReferenceMs: serial.elapsedMs, kvReadMs: 40, physicalReads: 2, providerCalls: 0});
+});
+
+test('default leaderboard only reads saved chains', {concurrency: false}, async t => {
+  const clock = new Clock(t), kv = new KV(clock, 40), p = provider(t, clock);
+  kv.values.set('leaderboard:entries', JSON.stringify([{start: 'alpha', target: 'omega', path: ['alpha', 'middle', 'omega'], ts: EPOCH}]));
+  const result = await clock.value(async () => (await worker.fetch(new Request('https://worker.test/leaderboard'), {GAMES_CACHE: kv})).json());
+  assert.deepEqual(kv.reads.map(row => row.key), ['leaderboard:entries']);
+  assert.equal(result.value.category, 'connectors');
+  assert.equal(result.value.chainTotal, 1);
+  assert.equal(result.value.entries[0].username, 'middle');
+  assert.equal(p.calls.length, 0);
+});
+
+test('leaderboard limits cannot expose more than the capped result page', {concurrency: false}, async t => {
+  const clock = new Clock(t), kv = new KV(clock), p = provider(t, clock);
+  const chains = Array.from({length: 230}, (_, i) => ({start: `alpha-${i}`, target: 'omega', path: [`alpha-${i}`, `middle-${i}`, 'omega'], ts: EPOCH}));
+  kv.values.set('leaderboard:entries', JSON.stringify(chains));
+  for (const [limit, expected] of [['-1', 0], ['0', 0], ['500', 200], ['invalid', 50]]) {
+    const {value} = await clock.value(async () => (await worker.fetch(new Request(`https://worker.test/leaderboard?limit=${limit}`), {GAMES_CACHE: kv})).json());
+    assert.equal(value.entries.length, expected, limit);
+    assert.equal(value.total, chains.length);
+    assert.equal(value.chainTotal, chains.length);
+  }
+  assert.equal(p.calls.length, 0);
 });
 
 test('one cancelled profile subscriber returns promptly without cancelling the surviving fill', {concurrency: false}, async t => {

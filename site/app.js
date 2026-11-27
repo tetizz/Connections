@@ -4861,6 +4861,7 @@
     };
     void restoreSavedView();
     // Keep the global leaderboard off the initial critical path.
-    if (window.Leaderboard) window.Leaderboard.init();
+    window.Leaderboard?.init(username =>
+      state.players && Object.hasOwn(state.players, username) ? state.players[username] : null);
   });
 })();

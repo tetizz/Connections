@@ -79,7 +79,7 @@ Endpoints:
 - `GET /games?key=username:recent:N` checks KV first, then fetches public Chess.com archives on a miss and stores sanitized game rows for seven days.
 - `POST /search/start` starts a full-history backend search and returns its persistent job ID. A cached verified route may accompany a queued/running job as a provisional incumbent.
 - `GET /search/job?id=...` returns live progress or the finished chain.
-- `GET|POST /search/warm` refreshes common target/profile/game caches in the background.
+- `GET|POST /search/warm` refreshes common target/profile/game caches only with `CACHE_WARMING_ENABLED=true` and a valid owner code. Warming is disabled by default and deployment installs no recurring warm schedule. Status and graph inspection remain available through `?status=1` and `?graph=1`.
 - `GET /profile?username=...` returns Chess.com profile details, ratings, and recent public games.
 - `GET /suggest?query=...` returns username autocomplete suggestions.
 - `POST /submit` accepts server-verified search results for the historical rankings and rate-limits writes by IP. This historical ranking is separate from the live top-player search.

@@ -392,6 +392,7 @@ export default {
     } catch (error) { metrics?.finish(500); throw error; }
   },
   async scheduled(controller, env, ctx) {
+    if (env.CACHE_WARMING_ENABLED !== true && env.CACHE_WARMING_ENABLED !== "true") return;
     const metrics=createPerformanceMetrics(env, {handler:"scheduled",route:"/search/warm",method:"OTHER"});
     ctx.waitUntil((async()=>{
       let status=200;
@@ -3440,6 +3441,12 @@ async function handleWarm(url, request, env, ctx) {
   const indexOnly = url.searchParams.get("index") === "1";
   const graphStatusOnly = url.searchParams.get("graph") === "1";
   const force = url.searchParams.get("force") === "1";
+  if (!statusOnly && !graphStatusOnly) {
+    if (env.CACHE_WARMING_ENABLED !== true && env.CACHE_WARMING_ENABLED !== "true") {
+      return json({ error: "cache warming is disabled" }, 403, "no-store");
+    }
+    if (!ownerAuthorized(request, env)) return json({ error: "unauthorized" }, 401, "no-store");
+  }
   const status = await env.GAMES_CACHE.get(WARM_STATUS_KEY, { type: "json" });
   if (statusOnly) {
     const graphNodes = await readGraphIndexNodeCount(env);
@@ -3460,7 +3467,6 @@ async function handleWarm(url, request, env, ctx) {
     }, 200, "no-store");
   }
   if (indexOnly) {
-    if (!ownerAuthorized(request, env)) return json({ error: "unauthorized" }, 401, "no-store");
     const graphNodes = await rebuildGraphIndex(env);
     await env.GAMES_CACHE.put(WARM_STATUS_KEY, JSON.stringify({
       ...(status || {}),
@@ -3470,9 +3476,6 @@ async function handleWarm(url, request, env, ctx) {
       graphNodes,
     }), { expirationTtl: KV_RETENTION_SECONDS, metadata: { type: "warm" } });
     return json({ ok: true, graphNodes, status: publicWarmStatus({ ...status, status: "ready", updatedAt: Date.now(), graphNodes }) }, 200, "no-store");
-  }
-  if (force && !ownerAuthorized(request, env)) {
-    return json({ error: "unauthorized" }, 401, "no-store");
   }
   const age = Date.now() - (Number.isFinite(status?.updatedAt) ? status.updatedAt : 0);
   const currentRelease = status?.release === WORKER_RELEASE;

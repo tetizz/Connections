@@ -7,7 +7,13 @@ class Storage {
   async get(key){if(Array.isArray(key))assert.ok(key.length<=128);return Array.isArray(key)?new Map(key.filter(k=>this.values.has(k)).map(k=>[k,structuredClone(this.values.get(k))])):structuredClone(this.values.get(key));}
   async put(key,value){if(typeof key==='object'){assert.ok(Object.keys(key).length<=128);for(const[k,v]of Object.entries(key))this.values.set(k,structuredClone(v));}else this.values.set(key,structuredClone(value));}
   async delete(key){for(const k of Array.isArray(key)?key:[key])this.values.delete(k);}
-  async transaction(fn){const before=structuredClone(this.values);try{return await fn();}catch(e){this.values=before;throw e;}}
+  async transaction(fn) {
+    const staged = new Storage();
+    staged.values = structuredClone(this.values);
+    const result = await fn(staged);
+    this.values = staged.values;
+    return result;
+  }
 }
 async function fixture(edges={}) {
   const storage=new Storage(),token='owned-lease-token';
@@ -20,6 +26,26 @@ async function fixture(edges={}) {
   }
   return{storage,token,action,step};
 }
+test('paged search reads and writes through the transaction and rolls back a failed page', async () => {
+  const f = await fixture();
+  const before = structuredClone(f.storage.values);
+  const transaction = f.storage.transaction.bind(f.storage);
+  f.storage.transaction = fn => transaction(async staged => {
+    const put = staged.put.bind(staged);
+    let writes = 0;
+    staged.put = (...args) => {
+      if (++writes === 2) throw new Error('fixture page write failed');
+      return put(...args);
+    };
+    return fn(staged);
+  });
+  await assert.rejects(f.action('full-bfs-load'), /fixture page write failed/);
+  assert.deepEqual(f.storage.values, before);
+
+  f.storage.transaction = transaction;
+  assert.equal((await f.action('full-bfs-load')).node, 'alpha');
+  assert.ok(await f.storage.get('full-bfs:v1:meta'));
+});
 test('lossless queue admits opponents beyond800 and visited beyond8000, then proves shorter route',async()=>{
   const nodes=Array.from({length:9100},(_,i)=>[`node${i}`,url(10000+i)]);
   const f=await fixture({'forward:alpha':nodes,'backward:omega':[['node9099',url(99999)]]});

@@ -80,9 +80,9 @@ function result(meta) {
   return {accepted:true, version:meta.version, expanded:meta.expanded, visited:meta.visited,
     incomplete:meta.incomplete, best:meta.best?.chain || null, terminal:meta.terminal || null};
 }
-export async function pagedSearchAction(storage, action, input = {}) {
-  if(typeof storage.transaction!=='function')return{accepted:false};
-  return storage.transaction(async () => {
+export async function pagedSearchAction(nativeStorage, action, input = {}) {
+  if(typeof nativeStorage.transaction!=='function')return{accepted:false};
+  return nativeStorage.transaction(async storage => {
     const job=await storage.get('job');
     if(!owns(job,input.token))return{accepted:false};
     const meta=await initialize(storage,job);if(!meta)return{accepted:false};

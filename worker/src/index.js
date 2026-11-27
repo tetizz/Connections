@@ -25,6 +25,7 @@ const WORKER_RELEASE = "2026-11-27-bounded-search-retries-v11";
 const SEARCH_POLICY_VERSION = "fresh-search-v2";
 const searchJobKey = (id) => `search:job:${SEARCH_POLICY_VERSION}:${id}`;
 const searchPublicJobKey = (id) => `search:public:${SEARCH_POLICY_VERSION}:${id}`;
+const searchFinishedJobKey = (id) => `search:public-finished:${SEARCH_POLICY_VERSION}:${id}`;
 const searchDurableName = (id) => `${SEARCH_POLICY_VERSION}:${id}`;
 const CACHE_SCHEMA_VERSION = 2;
 const CACHED_GAMES_OBSERVED_AT = Symbol("cached-games-observed-at");
@@ -4440,8 +4441,36 @@ async function updateOwnedSearchJob(env, id, token, patch) {
 async function readPublicSearchJob(env, id) {
   const cleanId = cleanAnalyticsId(id);
   if (!cleanId) return null;
-  const record = await env.GAMES_CACHE.get(searchPublicJobKey(cleanId), { type: "json" });
-  return record?.policyVersion === SEARCH_POLICY_VERSION ? publicSearchJobShape(record) : null;
+  let finished = null;
+  try {
+    const record = await env.GAMES_CACHE.get(searchFinishedJobKey(cleanId), { type: "json" });
+    if (record?.id === cleanId && Number.isFinite(record.createdAt) && isFinishedPublicJob(record)) {
+      const shaped = publicSearchJobShape(record);
+      if (shaped && shaped.start !== shaped.target) finished = shaped;
+    }
+  } catch { /* An optional completed snapshot must not hide the legacy fallback. */ }
+  let current = null;
+  let currentCreatedAt;
+  try {
+    const record = await env.GAMES_CACHE.get(searchPublicJobKey(cleanId), { type: "json" });
+    if (record?.id === cleanId) {
+      current = publicSearchJobShape(record);
+      currentCreatedAt = record.createdAt;
+    }
+  } catch (error) {
+    if (!finished) throw error;
+  }
+  if (!finished) return current;
+  if (current && current.start !== current.target &&
+      Number.isFinite(currentCreatedAt) && currentCreatedAt > finished.createdAt) {
+    return current;
+  }
+  return finished;
+}
+
+function isFinishedPublicJob(job) {
+  return ["not_found", "timeout"].includes(job?.status) ||
+    (job?.status === "found" && (job.shortestVerified === true || Boolean(job.runControl?.stopReason)));
 }
 
 async function writePublicSearchJob(env, job) {
@@ -4459,7 +4488,11 @@ async function writePublicSearchJob(env, job) {
   if (previous?.serialized === serialized ||
       (isActiveSearchStatus(publicJob.status) && previous?.critical === critical &&
        Date.now() - previous.at < SEARCH_PUBLIC_PROGRESS_INTERVAL_MS)) return publicJob;
-  await env.GAMES_CACHE.put(searchPublicJobKey(publicJob.id), serialized, {
+  // Progress writes can finish after a result across request contexts. Keep
+  // irreversible results in a different key so late progress cannot replace them.
+  // Unverified found routes remain mutable because they may resume traversal.
+  const key = isFinishedPublicJob(publicJob) ? searchFinishedJobKey(publicJob.id) : searchPublicJobKey(publicJob.id);
+  await env.GAMES_CACHE.put(key, serialized, {
     expirationTtl: SEARCH_PUBLIC_JOB_TTL_SECONDS,
     metadata: { type: "search-public-job", start: publicJob.start, target: publicJob.target },
   });

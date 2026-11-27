@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test, { afterEach } from "node:test";
-import { SearchJobObject, __test as api } from "../src/index.js";
+import worker, { SearchJobObject, __test as api } from "../src/index.js";
 
 const originalFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = originalFetch; });
@@ -218,4 +218,162 @@ test("a failed public snapshot write remains eligible for an immediate retry", a
   await api.writePublicSearchJob(env, f.job);
   await api.writePublicSearchJob(env, f.job);
   assert.equal(attempts, 2, "only successful persistence may suppress another write");
+});
+
+for (const separateInvocationDomain of [false, true]) {
+  test(`delayed active snapshots cannot hide a finished result (${separateInvocationDomain ? 'independent modules' : 'same module'})`, async t => {
+    const f = fixture(t);
+    let providerCalls = 0;
+    globalThis.fetch = async () => {providerCalls++; throw new Error('Unexpected snapshot provider request');};
+    const records = new Map();
+    const writes = [];
+    let releaseActive;
+    const gate = new Promise(resolve => { releaseActive = resolve; });
+    let activeStarted;
+    const started = new Promise(resolve => { activeStarted = resolve; });
+    const env = {GAMES_CACHE: {
+      async get(key) { return records.has(key) ? JSON.parse(records.get(key)) : null; },
+      async put(key, value) {
+        const snapshot = JSON.parse(value);
+        writes.push(snapshot.status);
+        if (snapshot.status === 'running') { activeStarted(); await gate; }
+        records.set(key, value);
+      },
+    }};
+    const other = separateInvocationDomain
+      ? (await import('../src/index.js?snapshot-race-independent-domain')).__test : api;
+    const delayed = api.writePublicSearchJob(env, f.job);
+    await started;
+    const finished = {...f.job, status: 'found', shortestVerified: true,
+      chain: {found: true, path: ['alpha', 'middle', 'omega'], hops: []}};
+    await other.writePublicSearchJob(env, finished);
+    releaseActive();
+    await delayed;
+    const observed = await other.readPublicSearchJob(env, f.job.id);
+    assert.equal(observed.status, 'found');
+    assert.equal(observed.shortestVerified, true);
+    assert.deepEqual(observed.chain.path, finished.chain.path);
+    assert.deepEqual(writes, ['running', 'found'], 'race recovery must not add a KV rewrite loop');
+    assert.equal(providerCalls, 0);
+  });
+}
+
+test('healthy durable job polling does not read public snapshot keys', async t => {
+  const f = fixture(t);
+  const publicReads = [];
+  const env = {
+    GAMES_CACHE: {async get(key) {publicReads.push(key); throw new Error('Unexpected KV read');}},
+    __SEARCH_JOB_LOCAL: {id: f.job.id, object: {async applyAction() {
+      return {body: {job: {...f.job, processingUntil: f.clock() + 10000,
+        search: {...f.job.search, pagedSearchRequested: true}}}};
+    }}},
+  };
+  const response = await worker.fetch(new Request(`https://worker.test/search/job?id=${f.job.id}`), env);
+  assert.equal(response.status, 200);
+  assert.deepEqual(publicReads, []);
+});
+
+test('unverified found snapshots stay mutable when the authoritative search resumes', async t => {
+  const f = fixture(t);
+  const values = new Map();
+  const env = {GAMES_CACHE: {
+    async get(key) {return values.has(key) ? JSON.parse(values.get(key)) : null;},
+    async put(key, value) {values.set(key, value);},
+  }};
+  const provisional = {...f.job, status: 'found', shortestVerified: false,
+    chain: {found: true, path: ['alpha', 'middle', 'omega'], hops: []}};
+  await api.writePublicSearchJob(env, provisional);
+  const resumed = {...provisional, status: 'running', progress: 'Checking for a shorter route'};
+  await api.writePublicSearchJob(env, resumed);
+  assert.equal(values.size, 1);
+  assert.equal((await api.readPublicSearchJob(env, f.job.id)).status, 'running');
+});
+
+test('finished-key fallback accepts stopped routes and retains legacy completed snapshots', async t => {
+  const f = fixture(t);
+  const values = new Map();
+  let writes = 0;
+  const env = {GAMES_CACHE: {
+    async get(key) {return values.has(key) ? JSON.parse(values.get(key)) : null;},
+    async put(key, value) {writes++; values.set(key, value);},
+  }};
+  const stopped = {...f.job, status: 'timeout',
+    runControl: {...f.job.runControl, stopReason: 'no-progress'},
+    chain: {found: true, path: ['alpha', 'middle', 'omega'], hops: []}};
+  await api.writePublicSearchJob(env, stopped);
+  await api.writePublicSearchJob(env, stopped);
+  assert.equal(writes, 1);
+  const result = await api.readPublicSearchJob(env, f.job.id);
+  assert.equal(result.status, 'timeout');
+  assert.deepEqual(result.chain.path, stopped.chain.path);
+  values.clear();
+  values.set(api.searchPublicJobKey(f.job.id), JSON.stringify(api.publicSearchJob(stopped)));
+  assert.equal((await api.readPublicSearchJob(env, f.job.id)).status, 'timeout');
+});
+
+test('unreadable, unsupported and malformed finished snapshots preserve valid legacy fallback', async t => {
+  const f = fixture(t);
+  const valid = api.publicSearchJob(f.job);
+  const finished = {...valid, status: 'found', shortestVerified: true};
+  for (const bad of [new Error('fixture optional read failure'), {...finished, status: 'unknown'}, {...finished, createdAt: null},
+    {...finished, start: ''}, {...finished, target: 'alpha'}]) {
+    const env = {GAMES_CACHE: {async get(key) {
+      if (key === api.searchPublicJobKey(f.job.id)) return valid;
+      if (bad instanceof Error) throw bad;
+      return bad;
+    }}};
+    assert.equal((await api.readPublicSearchJob(env, f.job.id)).status, 'running');
+  }
+});
+
+test('failed and expired snapshots permit a new active search using the same client id', async t => {
+  const f = fixture(t);
+  for (const status of ['failed', 'expired']) {
+    const values = new Map();
+    const env = {GAMES_CACHE: {
+      async get(key) {return values.has(key) ? JSON.parse(values.get(key)) : null;},
+      async put(key, value) {values.set(key, value);},
+    }};
+    const prior = {...f.job, status};
+    values.set(api.searchJobKey(f.job.id), JSON.stringify(prior));
+    await api.writePublicSearchJob(env, prior);
+    const response = await worker.fetch(new Request('https://worker.test/search/start', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({searchId: f.job.id, start: 'different', target: 'omega', range: 'all'}),
+    }), env);
+    assert.equal(response.status, 202);
+    assert.ok([...values.keys()].every(key => !key.startsWith('search:public-finished:')),
+      'restartable failures must use the mutable snapshot key');
+    const resumed = await api.readPublicSearchJob(env, f.job.id);
+    assert.equal(resumed.status, 'queued');
+    assert.equal(resumed.start, 'different');
+  }
+});
+
+test('a new creation epoch can reuse an expired job id without being masked by its old result', async t => {
+  const f = fixture(t);
+  const values = new Map();
+  const env = {GAMES_CACHE: {
+    async get(key) {return values.has(key) ? JSON.parse(values.get(key)) : null;},
+    async put(key, value) {values.set(key, value);},
+  }};
+  await api.writePublicSearchJob(env, {...f.job, status: 'found', shortestVerified: true,
+    chain: {found: true, path: ['alpha', 'middle', 'omega'], hops: []}});
+  f.advance(1000);
+  const restarted = {...f.job, status: 'queued', createdAt: f.clock(), updatedAt: f.clock()};
+  await api.writePublicSearchJob(env, restarted);
+  assert.equal((await api.readPublicSearchJob(env, f.job.id)).status, 'queued');
+});
+
+test('a fallback without a valid creation time cannot replace a finished result', async t => {
+  const f = fixture(t);
+  const records = new Map();
+  const env = {GAMES_CACHE: {
+    async get(key) {return records.get(key) ?? null;},
+    async put(key, value) {records.set(key, JSON.parse(value));},
+  }};
+  await api.writePublicSearchJob(env, {...f.job, status: 'found', shortestVerified: true});
+  f.advance(1000);
+  records.set(api.searchPublicJobKey(f.job.id), {...api.publicSearchJob(f.job), createdAt: null});
+  assert.equal((await api.readPublicSearchJob(env, f.job.id)).status, 'found');
 });

@@ -14,7 +14,7 @@ const job = (generation, status = 'running') => ({
 });
 
 function pollFixture(replies, initialJob) {
-  const requests = [], merged = [], proofs = [], records = new Map();
+  const requests = [], merged = [], proofs = [], clears = [], records = new Map();
   records.set('active', JSON.stringify({id: 'test-job', start: 'alpha', target: 'omega', ...(initialJob?.generation ? {generation: initialJob.generation} : {})}));
   const state = {searchJobs: new Map(initialJob ? [['test-job', initialJob]] : [])};
   const context = vm.createContext({
@@ -25,17 +25,17 @@ function pollFixture(replies, initialJob) {
     workerBase: () => 'https://fixture.invalid', isCurrent: () => true,
     fetchJsonWithRetry: async url => {
       requests.push(url);
+      assert.ok(replies.length, 'unexpected extra poll');
       const next = replies.shift();
-      assert.ok(next, 'unexpected extra poll');
       if (next instanceof Error) throw next;
-      return {data: {job: next}};
+      return {data: next === null ? null : {job: next}};
     },
-    wait: async () => {}, clearActiveJob() {}, showServerJobProgress() {}, statusText: String,
+    wait: async () => {}, clearActiveJob(...args) {clears.push(args);}, showServerJobProgress() {}, statusText: String,
     mergeSearchJobSnapshot: next => {merged.push(next); state.searchJobs.set(next.id, next); return next;},
     applyServerChain: async next => {proofs.push(next); return true;},
   });
   vm.runInContext(extract('  async function pollServerSearchJob(', '  function mergeSearchJobSnapshot('), context);
-  return {context, requests, merged, proofs, records};
+  return {context, requests, merged, proofs, clears, records};
 }
 
 test('ordinary polling pins a validated generation and reuses it without additional requests', async () => {
@@ -72,6 +72,30 @@ test('legacy generationless Worker snapshots still finish an unpinned search', a
   const f = pollFixture([job(undefined, 'found')]);
   assert.equal((await f.context.pollServerSearchJob('test-job')).status, 'found');
   assert.equal(new URL(f.requests[0]).searchParams.has('generation'), false);
+});
+
+test('an explicitly invalid generation cannot turn a pinned poll into an unpinned one', async () => {
+  for (const generation of [null, '', 42]) {
+    const f = pollFixture([], job(firstGeneration));
+    await assert.rejects(f.context.pollServerSearchJob('test-job', {generation}), error => error.code === 'SEARCH_PROTOCOL_ERROR');
+    assert.deepEqual(f.requests, []);
+    assert.deepEqual(f.clears, []);
+  }
+});
+
+test('a malformed poll response cannot expire a saved attempt or publish anything', async () => {
+  const expected = {analyticsBase: {start: 'alpha', target: 'omega'}};
+  for (const invalid of [null, {}, {...job(firstGeneration), policyVersion: undefined}, {...job(firstGeneration), target: 'other'},
+    {...job(firstGeneration), id: 'unrelated-job', policyVersion: 'fresh-search-v1'}]) {
+    const f = pollFixture([invalid, job(firstGeneration, 'found')], job(firstGeneration));
+    const saved = f.records.get('active');
+    await assert.rejects(f.context.pollServerSearchJob('test-job', expected), error => error.code === 'SEARCH_PROTOCOL_ERROR');
+    assert.deepEqual(f.clears, []);
+    assert.deepEqual(f.merged, []);
+    assert.deepEqual(f.proofs, []);
+    assert.equal(f.records.get('active'), saved);
+    assert.equal((await f.context.pollServerSearchJob('test-job', expected)).status, 'found');
+  }
 });
 
 test('confirmed ordinary replacement stops after one request while retaining its saved pin', async () => {
@@ -119,6 +143,18 @@ test('top-player resume pins saved generation and rejects replacement proof', as
   assert.equal(new URL(f.requests[0].url).searchParams.get('generation'), firstGeneration);
   assert.equal(f.proofs.length, 0);
   assert.equal(result.job.generation, firstGeneration);
+});
+
+test('top-player resume keeps the known job when an invalid snapshot claims another policy', async () => {
+  const saved = job(firstGeneration);
+  for (const invalid of [{...saved, policyVersion: undefined}, {...saved, id: 'unrelated-job', policyVersion: 'fresh-search-v1'}]) {
+    const f = topFixture([invalid]);
+    const result = await f.context.traceTopCandidate('alpha', {username: 'omega'}, 1, {existing: {job: saved}, pollOnce: true});
+    assert.equal(result.status, 'paused');
+    assert.equal(result.job, saved);
+    assert.equal(f.requests.length, 1);
+    assert.deepEqual(f.proofs, []);
+  }
 });
 
 test('a deliberate top-player restart adopts its newly acknowledged generation', async () => {

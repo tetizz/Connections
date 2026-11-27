@@ -67,6 +67,17 @@ test('supersession while request is pending prevents stale progress rendering',a
 test('old-policy progress cannot render and clears resumable job',async()=>{
  const f=fixture(),done=f.poll();const rejected=assert.rejects(done,e=>e.code==='SEARCH_POLICY_EXPIRED');await f.reply({...job(chain()),policyVersion:'fresh-search-v1'});await rejected;assert.equal(f.renders.length,0);assert.deepEqual(f.clears,['job-current']);
 });
+test('a rejected start cannot replace or clear an unrelated saved job',async()=>{
+ for(const invalid of [null,{...job(chain(),'found'),target:'other'},{...job(chain()),policyVersion:'fresh-search-v1'}]){
+  const f=fixture(),done=f.run();
+  await f.reply(invalid);await done;
+  assert.equal(f.requests.length,1);
+  assert.equal(f.state.searchJobs.size,0);
+  assert.deepEqual(f.clears,[]);
+  assert.deepEqual(f.renders,[]);
+  assert.deepEqual(f.submissions,[]);
+ }
+});
 test('initial running route is provisional and background polling never repeats its render or completion effects',async()=>{
  const f=fixture(),first=chain(),done=f.run();await f.reply(job(first));await done;assert.equal(f.renders.length,1);assert.equal(f.events.length,0);assert.equal(f.submissions.length,0);assert.ok(f.statuses.every(s=>s.kind!=='done'));
  await f.reply(job(first));assert.equal(f.renders.length,1);await f.reply(job(first,'found'));assert.equal(f.renders.length,1);assert.equal(f.events.length,1);assert.equal(f.submissions.length,1);

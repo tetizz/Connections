@@ -713,8 +713,9 @@
       return current;
     };
     const validate = (next, expectedId = null, acknowledgedStart = false) => {
-      if (!next?.id) throw Object.assign(new Error("The search service returned no job."), { code: "SEARCH_PROTOCOL_ERROR" });
-      if (next.policyVersion !== SEARCH_POLICY_VERSION) throw Object.assign(new Error("This job belongs to an older search policy. Start a fresh search."), { code: "SEARCH_POLICY_EXPIRED" });
+      if (typeof next?.id !== "string" || !next.id || typeof next.policyVersion !== "string" || !next.policyVersion) {
+        throw Object.assign(new Error("The search service returned an incomplete job."), { code: "SEARCH_PROTOCOL_ERROR" });
+      }
       if (next.start !== start || next.target !== target || (expectedId && next.id !== expectedId)) {
         throw Object.assign(new Error("The search response does not match the requested player pair."), { code: "SEARCH_PROTOCOL_ERROR" });
       }
@@ -724,6 +725,7 @@
       if (generation !== undefined && (next.generation === undefined || (!acknowledgedStart && next.generation !== generation))) {
         throw Object.assign(new Error("Search attempt changed. Start the intended search again."), {code: "SEARCH_GENERATION_CHANGED"});
       }
+      if (next.policyVersion !== SEARCH_POLICY_VERSION) throw Object.assign(new Error("This job belongs to an older search policy. Start a fresh search."), { code: "SEARCH_POLICY_EXPIRED" });
       if (next.chain?.found && (window.SavedRoutes?.routeStepCount(next.chain) == null ||
           next.chain.path[0] !== start || next.chain.path.at(-1) !== target || pathHasBlockedUser(next.chain.path))) {
         throw Object.assign(new Error("The route proof does not match the requested players."), { code: "SEARCH_PROTOCOL_ERROR" });
@@ -3650,12 +3652,15 @@
       );
       if (!isCurrent()) return true;
       const job = data?.job;
-      if (job?.policyVersion !== SEARCH_POLICY_VERSION) throw Object.assign(new Error("Start a new fresh search."), { code: "SEARCH_POLICY_EXPIRED" });
-      if (!job?.id) throw Object.assign(new Error("job start failed"), { code: "SEARCH_PROTOCOL_ERROR" });
+      if (typeof job?.id !== "string" || !job.id || typeof job.policyVersion !== "string" || !job.policyVersion ||
+          job.start !== start || job.target !== target) {
+        throw Object.assign(new Error("The search response does not match the requested job."), { code: "SEARCH_PROTOCOL_ERROR" });
+      }
       if (job.generation !== undefined &&
           (typeof job.generation !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(job.generation))) {
         throw Object.assign(new Error("The search service returned an invalid attempt."), {code: "SEARCH_PROTOCOL_ERROR"});
       }
+      if (job.policyVersion !== SEARCH_POLICY_VERSION) throw Object.assign(new Error("Start a new fresh search."), { code: "SEARCH_POLICY_EXPIRED" });
       activeJob = job;
       state.searchJobs.set(job.id, job);
       saveActiveJob({ id: job.id, generation: job.generation, start, target, range, searchId: analyticsBase.searchId, policyVersion: job.policyVersion });
@@ -3870,7 +3875,7 @@
         return true;
       }
       if (error?.status === 410 || error?.code === "SEARCH_POLICY_EXPIRED") {
-        clearActiveJob(activeJob?.id || "", activeJob?.generation);
+        if (activeJob?.id) clearActiveJob(activeJob.id, activeJob.generation);
         showStatus("error", "This search has expired. Start a new search.");
         return true;
       }
@@ -3917,7 +3922,7 @@
     const remoteBase = workerBase();
     if (!remoteBase || !id) return null;
     const validGeneration = value => typeof value === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
-    let pinnedGeneration = generation ?? state.searchJobs.get(id)?.generation;
+    let pinnedGeneration = generation === undefined ? state.searchJobs.get(id)?.generation : generation;
     if (pinnedGeneration !== undefined && !validGeneration(pinnedGeneration)) {
       throw Object.assign(new Error("The saved search attempt is invalid."), {code: "SEARCH_PROTOCOL_ERROR"});
     }
@@ -3976,16 +3981,19 @@
         continue;
       }
 
-      if (data?.job?.policyVersion !== SEARCH_POLICY_VERSION) {
-        clearActiveJob(id, pinnedGeneration);
-        throw Object.assign(new Error("This search belongs to an older policy. Start a new search."), { code: "SEARCH_POLICY_EXPIRED" });
-      }
-      const next = data.job;
-      if (next.id !== id || (next.generation !== undefined && !validGeneration(next.generation))) {
+      const next = data?.job;
+      if (!next || next.id !== id || typeof next.policyVersion !== "string" || !next.policyVersion ||
+          (analyticsBase?.start && next.start !== analyticsBase.start) ||
+          (analyticsBase?.target && next.target !== analyticsBase.target) ||
+          (next.generation !== undefined && !validGeneration(next.generation))) {
         throw Object.assign(new Error("The search service returned an invalid attempt."), {code: "SEARCH_PROTOCOL_ERROR"});
       }
       if (pinnedGeneration !== undefined && next.generation !== pinnedGeneration) {
         throw Object.assign(new Error("Search attempt changed. Start the intended search again."), {code: "SEARCH_GENERATION_CHANGED"});
+      }
+      if (next.policyVersion !== SEARCH_POLICY_VERSION) {
+        clearActiveJob(id, pinnedGeneration);
+        throw Object.assign(new Error("This search belongs to an older policy. Start a new search."), { code: "SEARCH_POLICY_EXPIRED" });
       }
       if (pinnedGeneration === undefined && next.generation !== undefined) {
         pinnedGeneration = next.generation;

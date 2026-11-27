@@ -104,6 +104,17 @@ test('a user top-player run started while metadata waits prevents automatic save
   assert.equal(f.polls.length, 0, 'older foreground work must not resume over user-selected work');
 });
 
+test('blocked username storage still lets a top-player search start', async () => {
+  const f = fixture();
+  f.element('#search-start').value = 'alice';
+  f.context.localStorage.setItem = () => { throw new Error('Storage access denied'); };
+  let failed = null;
+  void f.context.runTopPlayersTrace().catch(error => { failed = error; });
+  await flush();
+  assert.equal(failed, null);
+  assert.equal(f.topStarts.length, 1);
+});
+
 const sharedProof = { found: true, path: ['shared-start', 'shared-target'], target: 'shared-target', display: 'Shared Target', players: { 'shared-start': { username: 'shared-start' } } };
 
 for (const [kind, verified] of [['short', true], ['long', true], ['long', false]]) {

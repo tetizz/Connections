@@ -146,6 +146,25 @@ test("fresh policy jobs retain resume reliability and policy-bound persistence",
   await f.context.resumeActiveSearchJob();assert.equal(f.context.polled,"fresh");assert.equal(f.context.applied.id,"fresh");assert.equal(f.storage.has(activeKey),false);
 });
 
+test("blocked browser storage does not reject startup resume or a new search", async () => {
+  const f = fixture();
+  const denied = () => { throw new Error("Storage access denied"); };
+  f.context.localStorage.getItem = denied;
+  f.context.localStorage.setItem = denied;
+  f.context.localStorage.removeItem = denied;
+  await assert.doesNotReject(f.context.resumeActiveSearchJob());
+  await assert.doesNotReject(f.run("alpha", "omega"));
+  assert.equal(f.serverCalls.length, 1);
+});
+
+test("an unremovable malformed saved job does not reject startup", async () => {
+  const f = fixture();
+  f.storage.set(activeKey, "broken JSON");
+  f.context.localStorage.removeItem = () => { throw new Error("Storage is read-only"); };
+  await assert.doesNotReject(f.context.resumeActiveSearchJob());
+  assert.equal(f.context.polled, undefined);
+});
+
 test("resuming a job stopped by the server clears it and keeps the saved route visible", async () => {
   const f = fixture();
   const route = { found: true, path: ["alpha", "omega"], hops: [

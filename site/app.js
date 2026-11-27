@@ -583,7 +583,7 @@
       return;
     }
     $("#search-start").value = start;
-    localStorage.setItem(LS_KEY, start);
+    try { localStorage.setItem(LS_KEY, start); } catch { /* Remembering the username is optional. */ }
     $("#setting-username").value = start;
     const candidates = savedBatch?.results?.length ? savedBatch.results.map(item => item.player)
       : topTraceCandidates().filter(player => player.username !== start);
@@ -4262,7 +4262,7 @@
       const current = JSON.parse(localStorage.getItem(LS_ACTIVE_JOB_KEY) || "null");
       if (!id || !current?.id || current.id === id) localStorage.removeItem(LS_ACTIVE_JOB_KEY);
     } catch {
-      localStorage.removeItem(LS_ACTIVE_JOB_KEY);
+      try { localStorage.removeItem(LS_ACTIVE_JOB_KEY); } catch { /* Storage can be unavailable for this visit. */ }
     }
   }
 
@@ -4399,8 +4399,10 @@
     recordSearchEvent("started", analyticsBase);
 
     // remember the username for next time
-    localStorage.setItem(LS_KEY, start);
-    localStorage.setItem(LS_RANGE_KEY, range);
+    try {
+      localStorage.setItem(LS_KEY, start);
+      localStorage.setItem(LS_RANGE_KEY, range);
+    } catch { /* Searching remains available when browser storage is blocked. */ }
     $("#setting-username").value = start;
 
     clearActiveJob();

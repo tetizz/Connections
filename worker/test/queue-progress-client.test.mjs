@@ -20,7 +20,7 @@ const snapshot = (expanded, chain = route, status = 'running') => ({
 // Actual ordinary controller, polling, snapshot merge, queue and status renderers.
 // Network and route-graph publication boundaries are mocked. Timers are inert.
 function fixture() {
-  const requests = [], elements = new Map(), published = [];
+  const requests = [], elements = new Map(), published = [], cleared = [];
   const state = { activeSearchOwner: 'search:queue-test', searchJobs: new Map() };
   const element = id => {
     if (!elements.has(id)) elements.set(id, {
@@ -40,7 +40,7 @@ function fixture() {
     document: { createElement: () => ({ textContent: '' }) },
     setInterval: () => 1, clearInterval() {}, wait: async () => {},
     fetchJsonWithRetry: (url, options) => new Promise(resolve => requests.push({ url, options, resolve })),
-    saveActiveJob() {}, clearActiveJob() {}, recordSearchEvent() {}, isWorkerUnavailable: () => false,
+    saveActiveJob() {}, clearActiveJob(id) { cleared.push(id); }, recordSearchEvent() {}, isWorkerUnavailable: () => false,
     window: { SavedRoutes: { routeStepCount: chain => chain.path.length - 1, isStrictlyShorter: (a, b) => a?.found && a.path.length < b.path.length } },
     showStatus: (kind, message) => { element('#search-status').innerHTML = message; },
     applyServerChain: async (job, analytics, options) => {
@@ -62,7 +62,7 @@ function fixture() {
     pending.replied = true; pending.resolve({ data: { job } }); await flush();
   };
   const stop = async () => { state.activeSearchOwner = 'search:replacement'; if (requests.some(r => !r.replied)) await reply(snapshot(8)); await flush(); };
-  return { state, element, requests, published, run, reply, stop };
+  return { state, element, requests, published, cleared, run, reply, stop };
 }
 
 for (const [label, known] of [['server start returns a verified route', null], ['saved verified route is being improved', route]]) {
@@ -92,4 +92,15 @@ test('ordinary foreground polling without an initial route already keeps queue c
     assert.equal(f.element('#queue-checked').textContent, '8');
     assert.equal(f.element('#queue-state').textContent, 'RUNNING');
   } finally { await f.stop(); await done; }
+});
+
+test('a stopped shorter-route check leaves the saved route visible without offering to resume', async () => {
+  const f = fixture(), done = f.run(route);
+  await f.reply(snapshot(0, route, 'queued'));
+  await done;
+  await f.reply({ ...snapshot(1, null, 'timeout'), runControl: { stopReason: 'deadline' } });
+  assert.deepEqual(f.cleared, ['queue-job']);
+  assert.equal(f.element('#queue-state').textContent, 'TIMEOUT');
+  assert.match(f.element('#search-status').innerHTML, /saved route is still available.*check ended/);
+  assert.equal(f.published.length, 1);
 });

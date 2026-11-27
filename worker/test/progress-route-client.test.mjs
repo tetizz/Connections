@@ -22,7 +22,7 @@ function fixture({holdHydration=false}={}){
   renderChain:chain=>{state.currentChain=chain;renders.push(plain(chain));element("#copy-share").dataset.shareUrl=context.buildLongShareUrl(chain);},
   setActiveChip:()=>{},metaShape:x=>x,hydratePlayers:()=>holdHydration?new Promise(resolve=>hydrations.push(resolve)):Promise.resolve(),nameOf:String,isValidProofTime:Number.isFinite,compactGraphLabel:String,
   submitLeaderboardChain:(...args)=>submissions.push(args),recordSearchEvent:(outcome,detail)=>events.push({outcome,detail}),
-  cleanUsernameInput:String,isWorkerUnavailable:()=>false,
+  cleanUsernameInput:value=>String(value??''),isWorkerUnavailable:()=>false,
  });
  vm.runInContext([
   section('  function isSearchComplete(', '  async function pollServerSearchJob('),
@@ -108,6 +108,29 @@ test('a terminal route without shortest proof remains provisional and keeps its 
  const f=fixture(),done=f.run();await f.reply(job());await f.reply({...job(chain(),'found'),shortestVerified:false,incomplete:true});await done;
  assert.equal(f.renders.length,1);assert.equal(f.events.length,0);assert.equal(f.submissions.length,0);assert.deepEqual(f.clears,[]);
  assert.equal(f.statuses.at(-1).kind,'working');assert.match(f.statuses.at(-1).text,/may not be the shortest/);
+});
+
+test('a bounded timeout keeps the route visible and removes the resumable job', async () => {
+ const f = fixture(), done = f.run(), route = chain();
+ await f.reply(job(route));
+ await done;
+ await f.reply({ ...job(route, 'timeout'), runControl: { stopReason: 'no-progress' } });
+ assert.deepEqual(f.renders.map(result => result.path), [route.path]);
+ assert.deepEqual(f.clears, ['job-current']);
+ assert.equal(f.statuses.at(-1).kind, 'done');
+ assert.match(f.statuses.at(-1).text, /Shortest route has not been verified/);
+ assert.equal(f.events.length, 0);
+ assert.equal(f.submissions.length, 0);
+});
+
+test('a stopped result returned by search start needs no extra poll', async () => {
+ const f = fixture(), done = f.run();
+ const stopped = { ...job(null, 'timeout'), runControl: { stopReason: 'deadline' }, progress: 'Search reached its time limit.' };
+ await f.reply(stopped);
+ assert.equal(f.requests.length, 1);
+ await done;
+ assert.deepEqual(f.clears, ['job-current']);
+ assert.match(f.statuses.at(-1).text, /time limit/);
 });
 
 test('a server start network failure reports unavailable without requesting a limited fallback',async()=>{

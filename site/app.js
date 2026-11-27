@@ -3634,6 +3634,10 @@
       : job?.status === "not_found" && job.incomplete !== true;
   }
 
+  function searchCanResume(job) {
+    return !isSearchComplete(job) && !(job?.status === "timeout" && job.runControl?.stopReason);
+  }
+
   async function runServerSearchFlow({ start, target, range, analyticsBase, mode, btn, status, logEl, knownChain = null }) {
     const remoteBase = workerBase();
     if (!remoteBase) {
@@ -3705,7 +3709,7 @@
           const sameProof = serverChainIdentity(candidate) === serverChainIdentity(displayedChain);
           if (!shorter && !sameProof) return false;
           const applied = await applyServerChain(finished, analyticsBase, {
-            checking: !isSearchComplete(finished),
+            checking: searchCanResume(finished),
             recordOutcome: isSearchComplete(finished) ? "found" : null,
             submit: isSearchComplete(finished),
             isCurrent,
@@ -3721,9 +3725,13 @@
             clearActiveJob(job.id);
             return;
           }
-          if (isSearchComplete(finished)) clearActiveJob(job.id);
+          if (!searchCanResume(finished)) clearActiveJob(job.id);
           finishSearchQueue(finished);
           const improved = await applyIfShorter(finished);
+          if (isCurrent() && !improved && finished?.status === "timeout" && !searchCanResume(finished)) {
+            showStatus("done", "Your saved route is still available. The shorter-route check ended before verifying the shortest route.");
+            return;
+          }
           if (!isCurrent() || improved || improvedByServer) return;
           if (isSearchComplete(finished)) {
             showStatus("done", "Your saved route is still the shortest verified route for this search.");
@@ -3773,9 +3781,9 @@
       let instantChainKey = "";
       if (job.chain?.found) {
         if (TERMINAL_SEARCH_STATUSES.has(job.status)) {
-          if (isSearchComplete(job)) clearActiveJob(job.id);
+          if (!searchCanResume(job)) clearActiveJob(job.id);
           finishSearchQueue(job);
-          await applyServerChain(job, analyticsBase, { checking: !isSearchComplete(job),
+          await applyServerChain(job, analyticsBase, { checking: searchCanResume(job),
             recordOutcome: isSearchComplete(job) ? "found" : null, submit: isSearchComplete(job), isCurrent });
           return true;
         }
@@ -3798,12 +3806,12 @@
         })
           .then(async (finished) => {
             if (!isCurrent()) return;
-            if (isSearchComplete(finished)) clearActiveJob(job.id);
+            if (!searchCanResume(finished)) clearActiveJob(job.id);
             finishSearchQueue(finished);
             if (finished?.chain?.found) {
               const finalChainKey = chainKey(finished.chain.path || []);
               await applyServerChain(finished, analyticsBase, {
-                checking: !isSearchComplete(finished),
+                checking: searchCanResume(finished),
                 recordOutcome: isSearchComplete(finished) ? "found" : null,
                 submit: isSearchComplete(finished),
                 scroll: finalChainKey !== instantChainKey,
@@ -3819,18 +3827,18 @@
           });
         return true;
       }
-      const finished = await pollServerSearchJob(job.id, {
+      const finished = TERMINAL_SEARCH_STATUSES.has(job.status) ? job : await pollServerSearchJob(job.id, {
         analyticsBase,
         logLine,
         isCurrent,
       });
       if (!isCurrent()) return true;
-      if (isSearchComplete(finished)) clearActiveJob(job.id);
+      if (!searchCanResume(finished)) clearActiveJob(job.id);
       finishSearchQueue(finished);
       if (finished?.chain?.found) {
         const finalChainKey = chainKey(finished.chain.path || []);
         await applyServerChain(finished, analyticsBase, {
-          checking: !isSearchComplete(finished),
+          checking: searchCanResume(finished),
           recordOutcome: isSearchComplete(finished) ? (showedInstantChain && finalChainKey === instantChainKey ? "saved" : "found") : null,
           submit: isSearchComplete(finished),
           isCurrent,
@@ -4299,7 +4307,7 @@
         isCurrent: ownsResume,
       });
       if (!ownsResume()) return;
-      if (isSearchComplete(job)) clearActiveJob(record.id);
+      if (!searchCanResume(job)) clearActiveJob(record.id);
       if (!ownsResume()) return;
       finishSearchQueue(job);
       if (job?.chain?.found) {
@@ -4308,9 +4316,13 @@
           start: record.start,
           target: record.target,
           range: record.range,
-        }, { checking: !isSearchComplete(job), recordOutcome: isSearchComplete(job) ? "found" : null, submit: isSearchComplete(job), isCurrent: ownsResume });
+        }, { checking: searchCanResume(job), recordOutcome: isSearchComplete(job) ? "found" : null, submit: isSearchComplete(job), isCurrent: ownsResume });
       } else if (job) {
         if (!ownsResume()) return;
+        if (saved && job.status === "timeout" && !searchCanResume(job)) {
+          showStatus("done", "Your saved route is still available. The shorter-route check ended before verifying the shortest route.");
+          return;
+        }
         showStatus("error", job.progress || "The saved search finished without a connection.");
         if (!ownsResume()) return;
         renderChain({

@@ -86,6 +86,7 @@ function fixture({ chains = publicData, serverHandled = true } = {}) {
     section("  function precomputedChain(", "  async function quickBridge("),
     section("  function renderChain(", "  function qualityFromChain("),
     section("  function resetSearchQueue(", "  function compactJobId("),
+    section("  function searchCanResume(", "  async function runServerSearchFlow("),
     section("  function saveActiveJob(", "  function warmSharedCaches("),
     section("  async function runSearch(", "  function metaShape("),
     section("  function showStatus(", "  function applyTheme("),
@@ -143,6 +144,26 @@ test("fresh policy jobs retain resume reliability and policy-bound persistence",
   const f=fixture();f.context.saveActiveJob({id:"fresh",searchId:"fresh",start:"fredalsup",target:"pianoskater",range:"auto"});
   assert.equal(JSON.parse(f.storage.get(activeKey)).policyVersion,"fresh-search-v2");
   await f.context.resumeActiveSearchJob();assert.equal(f.context.polled,"fresh");assert.equal(f.context.applied.id,"fresh");assert.equal(f.storage.has(activeKey),false);
+});
+
+test("resuming a job stopped by the server clears it and keeps the saved route visible", async () => {
+  const f = fixture();
+  const route = { found: true, path: ["alpha", "omega"], hops: [
+    { from: "alpha", to: "omega", url: "https://www.chess.com/game/live/1" },
+  ] };
+  f.context.rememberVerifiedRoute({ start: "alpha", target: "omega", policyVersion: "fresh-search-v2", chain: route });
+  f.context.saveActiveJob({ id: "fresh", start: "alpha", target: "omega", range: "all" });
+  let polls = 0;
+  f.context.pollServerSearchJob = async () => {
+    polls++;
+    return { id: "fresh", status: "timeout", runControl: { stopReason: "deadline" } };
+  };
+  await f.context.resumeActiveSearchJob();
+  assert.equal(f.storage.has(activeKey), false);
+  assert.deepEqual(plain(f.state.currentChain.path), route.path);
+  assert.match(f.element("#search-status").textContent, /saved route is still available/);
+  await f.context.resumeActiveSearchJob();
+  assert.equal(polls, 1);
 });
 
 test("metadata startup does not fetch or automatically render showcase answers", () => {

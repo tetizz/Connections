@@ -8,7 +8,7 @@ const plain=x=>JSON.parse(JSON.stringify(x));
 const flush=()=>new Promise(resolve=>setImmediate(resolve));
 function fixture({holdHydration=false}={}){
  const requests=[],renders=[],events=[],submissions=[],statuses=[],scrolls=[],clears=[],saves=[],hydrations=[],cards=[];
- const state={activeSearchOwner:'search:test-search',searchJobs:new Map(),players:{},currentChain:null};
+ const state={activeSearchOwner:'search:job-current',searchJobs:new Map(),players:{},currentChain:null};
  const elements=new Map();
  const element=key=>{if(!elements.has(key))elements.set(key,{hidden:false,disabled:false,className:'',innerHTML:'',dataset:{},children:[],setAttribute(){},querySelectorAll:()=>key==='#cards'?cards:[],appendChild(x){this.children.push(x);},removeChild(){this.children.shift();},scrollIntoView(){scrolls.push(key);}});return elements.get(key);};
  const context=vm.createContext({state,Date,URL,URLSearchParams,console,location:{href:"https://example.invalid/"},CHAIN_PARAM:"chain",SHORT_CHAIN_PARAM:"c",LEGACY_SHARE_PARAM:"share",encodeSharePayload:chain=>JSON.stringify(context.sharePayload(chain)),
@@ -34,8 +34,8 @@ function fixture({holdHydration=false}={}){
   section('  function sharePayload(', '  function decodeSharePayload('),
   section('  function proofDetails(', '  function avatarEl('),
  ].join('\n'),context,{filename:'actual-progress-route-controller.js'});
- const run=()=>context.runServerSearchFlow({start:'alice',target:'bob',range:'all',analyticsBase:{searchId:'test-search'},mode:{label:'all history'},btn:element('button'),status:element('status'),logEl:element('log')});
- const poll=()=>context.pollServerSearchJob('job-current',{analyticsBase:{searchId:'test-search'},isCurrent:()=>state.activeSearchOwner==='search:test-search'});
+ const run=()=>context.runServerSearchFlow({start:'alice',target:'bob',range:'all',analyticsBase:{searchId:'job-current'},mode:{label:'all history'},btn:element('button'),status:element('status'),logEl:element('log')});
+ const poll=()=>context.pollServerSearchJob('job-current',{analyticsBase:{searchId:'job-current'},isCurrent:()=>state.activeSearchOwner==='search:job-current'});
  const reply=async job=>{const pending=requests.find(r=>!r.replied);assert.ok(pending,'an actual request must be pending');pending.replied=true;pending.resolve(plain(job));await flush();};
  return {context,state,requests,renders,events,submissions,statuses,scrolls,clears,saves,hydrations,cards,element,run,poll,reply};
 }
@@ -68,7 +68,7 @@ test('old-policy progress cannot render and clears resumable job',async()=>{
  const f=fixture(),done=f.poll();const rejected=assert.rejects(done,e=>e.code==='SEARCH_POLICY_EXPIRED');await f.reply({...job(chain()),policyVersion:'fresh-search-v1'});await rejected;assert.equal(f.renders.length,0);assert.deepEqual(f.clears,['job-current']);
 });
 test('a rejected start cannot replace or clear an unrelated saved job',async()=>{
- for(const invalid of [null,{...job(chain(),'found'),target:'other'},{...job(chain()),policyVersion:'fresh-search-v1'}]){
+ for(const invalid of [null,{...job(chain(),'found'),target:'other'},{...job(chain(),'found'),id:'unrelated-job'},{...job(chain()),policyVersion:'fresh-search-v1'}]){
   const f=fixture(),done=f.run();
   await f.reply(invalid);await done;
   assert.equal(f.requests.length,1);

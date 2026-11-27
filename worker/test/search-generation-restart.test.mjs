@@ -271,6 +271,39 @@ test('an explicit restart cannot recreate a predecessor that has already expired
   assert.equal(f.calls(), 0);
 });
 
+test('a stored job for a different ID cannot acknowledge or run the requested search', async t => {
+  const f = await fixture(t, 'running');
+  const unrelated = {...f.old, id:'unrelated-search'};
+  await f.storage.put('job', unrelated);
+  f.env.GAMES_CACHE.get = async key => key === api.searchJobKey(f.old.id) ? unrelated : null;
+  const {response: started, body} = await f.start();
+  assert.equal(started.status, 503);
+  assert.equal(body.job, undefined);
+  const pending = [];
+  const poll = await worker.fetch(new Request(`https://worker.test/search/job?id=${f.old.id}`), f.env,
+    {waitUntil(promise) {pending.push(promise);}});
+  assert.equal(poll.status, 503);
+  assert.equal((await poll.json()).job, undefined);
+  assert.deepEqual(pending, []);
+  assert.deepEqual(f.writes, []);
+  assert.equal(f.calls(), 0);
+});
+
+test('a mismatched native start reply is rejected before publishing a public snapshot', async t => {
+  const f = await fixture(t);
+  await f.storage.delete('job');
+  const applyAction = f.object.applyAction.bind(f.object);
+  f.env.__SEARCH_JOB_LOCAL.object = {async applyAction(action, body) {
+    if (action === 'start') return {status:200, body:{job:{...body.job, id:'unrelated-search'}}};
+    return applyAction(action, body);
+  }};
+  const {response, body} = await f.start();
+  assert.equal(response.status, 503);
+  assert.equal(body.job, undefined);
+  assert.equal(f.writes.some(key => key.startsWith('search:public')), false);
+  assert.equal(f.calls(), 0);
+});
+
 test('invalid requested generation is rejected before native polling or scheduling', async t => {
   const f = await fixture(t);
   let reads = 0;

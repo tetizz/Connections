@@ -135,6 +135,16 @@ test('top-player polling carries the generation acknowledged by start', async ()
   assert.equal(new URL(f.requests[1].url).searchParams.get('generation'), firstGeneration);
 });
 
+test('top-player start cannot adopt another request ID for the same player pair', async () => {
+  const f = topFixture([{...job(firstGeneration, 'found'), id: 'unrelated-job'}]);
+  const result = await f.context.traceTopCandidate('alpha', {username: 'omega'}, 1);
+  assert.equal(result.status, 'paused');
+  assert.equal(result.searchId, 'test-job');
+  assert.equal(result.job, null);
+  assert.equal(f.requests.length, 1);
+  assert.deepEqual(f.proofs, []);
+});
+
 test('top-player resume pins saved generation and rejects replacement proof', async () => {
   const f = topFixture([job(secondGeneration, 'found')]);
   const result = await f.context.traceTopCandidate('alpha', {username: 'omega'}, 1, {existing: {job: job(firstGeneration)}, pollOnce: true});

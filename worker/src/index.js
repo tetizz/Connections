@@ -683,7 +683,9 @@ async function handleSearchStart(request, env, ctx) {
   const id = requestId || crypto.randomUUID();
   if (!start || !target || start === target) return json({ error: "missing fields" }, 400);
 
-  const existing = await readSearchJob(env, id);
+  let existing;
+  try { existing = await readSearchJob(env, id); }
+  catch { return searchStatusUnavailable(id); }
   if (restartRequested && !existing) return json({ error: "The search attempt to restart is no longer available." }, 409, "no-store");
   const mayRestart = restartRequested && restartableSearch(existing) && generationMatches(existing, restartGeneration);
   // Retrying a start acknowledges the saved attempt, even after it fails. Only
@@ -967,7 +969,7 @@ async function handleSearchJob(url, env, ctx) {
     const publicJob = await readPublicSearchJob(env, id, generation).catch(() => null);
     if (publicJob) return json({ ok: true, job: publicJob, warning: "snapshot" }, 200, "no-store");
     const kvJob = await env.GAMES_CACHE.get(searchJobKey(id), { type: "json" })
-      .then((record) => record?.policyVersion === SEARCH_POLICY_VERSION &&
+      .then((record) => record?.id === id && record.policyVersion === SEARCH_POLICY_VERSION &&
         (!generation || generationMatches(record, generation)) ? publicSearchJob(record) : null)
       .catch(() => null);
     if (kvJob) return json({ ok: true, job: kvJob, warning: "kv-snapshot" }, 200, "no-store");
@@ -4443,6 +4445,7 @@ async function readSearchJob(env, id, generation = null) {
   const durable = await durableSearchJobRequest(env, id, "read", {}, { timeoutMs: SEARCH_DURABLE_READ_TIMEOUT_MS });
   if (durable.used && durable.job) {
     const job=durable.job;
+    if (job.id !== id) throw new Error("Saved search ID does not match its storage key.");
     if (generation && !generationMatches(job, generation)) {
       if (job.generation) throw new SearchAttemptChanged();
       return null;
@@ -4461,6 +4464,7 @@ async function readSearchJob(env, id, generation = null) {
   if (generation && !generationMatches(record, generation)) return null;
   const job = record?.policyVersion === SEARCH_POLICY_VERSION
     ? searchJobShape({ ...record, createdAt: Number.isFinite(record.createdAt) ? record.createdAt : 0 }) : null;
+  if (job && job.id !== id) throw new Error("Saved search ID does not match its storage key.");
   if (job?.runControl.stopReason && !record.runControl?.stopReason) {
     await env.GAMES_CACHE.put(searchJobKey(id), JSON.stringify(job), { expirationTtl: SEARCH_JOB_TTL_SECONDS });
     await writePublicSearchJob(env, job);
@@ -4487,6 +4491,7 @@ async function startSearchJob(env, requested, existing) {
   const durable = await durableSearchJobRequest(env, requested.id, "start",
     { job: requested, previous: searchAttemptStamp(existing) }, { timeoutMs: SEARCH_DURABLE_WRITE_TIMEOUT_MS });
   if (durable.used) {
+    if (durable.job?.id !== requested.id) return null;
     if (durable.job?.generation === requested.generation) await writePublicSearchJob(env, durable.job);
     return durable.job;
   }

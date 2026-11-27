@@ -21,7 +21,7 @@ const snapshot = (expanded, chain = route, status = 'running') => ({
 // Network and route-graph publication boundaries are mocked. Timers are inert.
 function fixture() {
   const requests = [], elements = new Map(), published = [], cleared = [];
-  const state = { activeSearchOwner: 'search:queue-test', searchJobs: new Map() };
+  const state = { activeSearchOwner: 'search:queue-job', searchJobs: new Map() };
   const element = id => {
     if (!elements.has(id)) elements.set(id, {
       hidden: false, disabled: false, innerHTML: '', textContent: '', children: [],
@@ -55,7 +55,7 @@ function fixture() {
     section('  function serverChainIdentity(', '  async function applyServerChain('),
   ].join('\n'), context, { filename: 'actual-queue-controller.js' });
   const run = knownChain => context.runServerSearchFlow({ start: 'alice', target: 'bob', range: 'all',
-    analyticsBase: { searchId: 'queue-test' }, mode: { label: 'full history' }, knownChain,
+    analyticsBase: { searchId: 'queue-job' }, mode: { label: 'full history' }, knownChain,
     btn: element('button'), status: element('#search-status'), logEl: element('#search-log') });
   const reply = async job => {
     const pending = requests.find(request => !request.replied); assert.ok(pending, 'expected a pending mock service request');

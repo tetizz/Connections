@@ -768,7 +768,7 @@
           method: "POST", headers: { "Content-Type": "application/json", "Accept": "application/json" },
           body: JSON.stringify({ start, target, range: "all", searchId: id, ...restart }),
         }, { attempts: 3, timeoutMs: 12000, stopOnRateLimit: true });
-        job = validate(data?.job, null, true);
+        job = validate(data?.job, id, true);
       } else validate(job);
       const initial = update();
       if (options.startOnly) return initial;
@@ -1877,7 +1877,8 @@
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         const ms = Math.round(performance.now() - started);
-        const job = data?.job || {};
+        const job = data?.job;
+        if (job?.id !== id) throw new Error("The speed-check response did not match its request.");
         rows.push({
           ...test,
           ms,
@@ -3677,7 +3678,7 @@
       );
       if (!isCurrent()) return true;
       const job = data?.job;
-      if (typeof job?.id !== "string" || !job.id || typeof job.policyVersion !== "string" || !job.policyVersion ||
+      if (typeof job?.id !== "string" || job.id !== startRecord.id || typeof job.policyVersion !== "string" || !job.policyVersion ||
           job.start !== start || job.target !== target) {
         throw Object.assign(new Error("The search response does not match the requested job."), { code: "SEARCH_PROTOCOL_ERROR" });
       }

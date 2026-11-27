@@ -75,8 +75,8 @@ class InterfaceContractTests(unittest.TestCase):
         self.assertIn('"data-avatar-src": av', APP)
         self.assertIn('img.loading = "lazy"', APP)
         self.assertIn('loading="lazy" decoding="async"', LEADERBOARD)
-        self.assertIn("window.Leaderboard.init()", APP)
-        self.assertIn("function init()", LEADERBOARD)
+        self.assertIn("window.Leaderboard?.init(", APP)
+        self.assertRegex(LEADERBOARD, r"function init\([^\n]*\) \{")
         self.assertIn("initialLoadObserver", LEADERBOARD)
 
     def test_dark_only_theme_and_narrow_layout_preserve_readability(self):

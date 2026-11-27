@@ -365,6 +365,34 @@ test('a new creation epoch can reuse an expired job id without being masked by i
   assert.equal((await api.readPublicSearchJob(env, f.job.id)).status, 'queued');
 });
 
+test('search start reports the authoritative native outcome before scheduling background work', async t => {
+  const f = fixture(t);
+  await f.storage.deleteAll();
+  const values = new Map();
+  const env = {
+    GAMES_CACHE: {
+      async get(key) {return values.has(key) ? JSON.parse(values.get(key)) : null;},
+      async put(key, value) {values.set(key, value);},
+    },
+    __SEARCH_JOB_LOCAL: {id: f.job.id, object: {async applyAction(action, body) {
+      if (action === 'write') f.advance(api.SEARCH_MAX_LIFETIME_MS + 1000);
+      return f.object.applyAction(action, body);
+    }}},
+  };
+  const background = [];
+  const response = await worker.fetch(new Request('https://worker.test/search/start', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({searchId: f.job.id, start: 'alpha', target: 'omega', range: 'all'}),
+  }), env, {waitUntil(promise) {background.push(promise);}});
+  await Promise.all(background);
+  const {job: reported} = await response.json();
+  const saved = await f.object.readJob();
+  assert.equal(saved.status, 'timeout');
+  assert.equal(reported.status, saved.status);
+  assert.deepEqual(reported.runControl, saved.runControl);
+  assert.equal(background.length, 0, 'a terminal authoritative outcome must not queue work');
+});
+
 test('a fallback without a valid creation time cannot replace a finished result', async t => {
   const f = fixture(t);
   const records = new Map();

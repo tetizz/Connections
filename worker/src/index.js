@@ -663,7 +663,7 @@ async function handleSearchStart(request, env, ctx) {
   }
 
   const incumbent = await readVerifiedPairForDisplay(env, start, target, range).catch(() => null);
-  const job = searchJobShape({
+  const requestedJob = searchJobShape({
     id,
     start,
     target,
@@ -680,8 +680,8 @@ async function handleSearchStart(request, env, ctx) {
     createdAt: Date.now(),
     updatedAt: Date.now(),
   });
-  await writeSearchJob(env, job);
-  if (ctx?.waitUntil) {
+  const job = await writeSearchJob(env, requestedJob);
+  if (ctx?.waitUntil && isActiveSearchStatus(job.status)) {
     ctx.waitUntil(runSearchJob(env, job).catch((error) => {
       console.warn(JSON.stringify({
         event: "search_start_background_failed",

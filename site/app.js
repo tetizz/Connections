@@ -560,6 +560,13 @@
     } catch { /* Backend jobs continue even when browser storage is unavailable. */ }
   }
 
+  function canResumeTopTraceItem(item) {
+    const job = item?.job;
+    if (job?.policyVersion !== undefined && job.policyVersion !== SEARCH_POLICY_VERSION) return false;
+    if (job?.id) return ["queued", "running"].includes(job.status);
+    return item?.status === "queued" && typeof item.searchId === "string" && /^[a-zA-Z0-9_-]{8,80}$/.test(item.searchId);
+  }
+
   async function resumeTopPlayersTrace() {
     try {
       const record = JSON.parse(localStorage.getItem(LS_TOP_TRACE_KEY) || "null");
@@ -567,7 +574,7 @@
       if (!record || record.policyVersion !== SEARCH_POLICY_VERSION || !Array.isArray(record.results) ||
           !cleanUsernameInput(record.start) || Date.now() - Number(record.ts || 0) > 7 * 24 * 60 * 60 * 1000 ||
           Number(foreground?.ts || 0) > Number(record.startedAt || record.ts || 0) ||
-          !record.results.some(item => !["found", "not_found"].includes(item.status))) return false;
+          !record.results.some(canResumeTopTraceItem)) return false;
       void runTopPlayersTrace(record);
       return true;
     } catch { return false; }
@@ -639,11 +646,15 @@
       while (cursor < results.length) {
         const index = cursor++;
         const previous = results[index];
-        if (savedBatch && ((previous.status === "found" && previous.job?.shortestVerified === true) ||
-            (previous.status === "not_found" && previous.job?.incomplete !== true))) continue;
+        if (savedBatch && !canResumeTopTraceItem(previous)) {
+          const complete = previous.job?.status === "found" && previous.job.shortestVerified === true ||
+            previous.job?.status === "not_found" && previous.job.incomplete !== true;
+          if (!complete) update(index, {...previous, status: "paused", error: "This saved attempt could not be resumed automatically. Start a new top-player search to try again."});
+          continue;
+        }
         update(index, { ...previous, status: "queued" });
         const next = await traceTopCandidate(start, previous.player, runId, {
-          existing: previous, startOnly: true, onUpdate: item => update(index, item),
+          existing: previous, startOnly: true, restoreOnly: Boolean(savedBatch), onUpdate: item => update(index, item),
         });
         update(index, next);
       }
@@ -685,7 +696,10 @@
       const progress = topTraceProgress(results);
       if (progress.found) await renderTopTraceCurrentTree(start, results, { scroll: true, progressive: Boolean(progress.unfinished || progress.checking) });
       if (progress.unfinished || progress.checking) {
-        showStatus("working", `${plainNumber(progress.found)} top-player routes found; ${plainNumber(progress.proven)} shortest verified. Live updates paused for ${plainNumber(progress.unfinished + progress.checking)} searches. Saved server jobs keep their progress; reload to resume updates.`);
+        const resumable = results.some(canResumeTopTraceItem);
+        showStatus(resumable ? "working" : progress.found ? "done" : "error", resumable
+          ? `${plainNumber(progress.found)} top-player routes found; ${plainNumber(progress.proven)} shortest verified. Live updates paused for ${plainNumber(progress.unfinished + progress.checking)} searches. Saved server jobs keep their progress; reload to resume updates.`
+          : `${plainNumber(progress.found)} top-player routes found; ${plainNumber(progress.proven)} shortest verified. Other saved searches could not be resumed. Start a new top-player search to continue.`);
       } else if (!progress.found) {
         showStatus("error", "The full top-player searches finished without a verified route. Open a target to inspect its search.");
       }
@@ -738,7 +752,13 @@
       if (generation !== undefined && !validGeneration(generation)) {
         throw Object.assign(new Error("The saved search attempt is invalid."), {code: "SEARCH_PROTOCOL_ERROR"});
       }
-      if (!job?.id || TERMINAL_SEARCH_STATUSES.has(job.status)) {
+      if (options.restoreOnly && (!job?.id || TERMINAL_SEARCH_STATUSES.has(job.status))) {
+        const generationQuery = generation === undefined ? "" : `&generation=${encodeURIComponent(generation)}`;
+        const {data} = await fetchJsonWithRetry(`${remoteBase}/search/job?id=${encodeURIComponent(id)}${generationQuery}`, {
+          headers: {"Accept": "application/json"},
+        }, {attempts: 1, timeoutMs: 7000, stopOnRateLimit: true});
+        job = validate(data?.job, id);
+      } else if (!job?.id || TERMINAL_SEARCH_STATUSES.has(job.status)) {
         // Save the idempotency key before the server can accept this start.
         // A reload after an unanswered POST must reuse the same search.
         options.onUpdate?.({ ...result, status: "queued" });

@@ -21,6 +21,7 @@ async function until(predicate) {
 function acceptanceFixture(t, { targets = ['omega'], holdFirstResponse = true } = {}) {
   const storage = new Map();
   const requests = [];
+  const lookups = [];
   const acceptedJobs = new Map();
   const responses = [];
   const pages = [];
@@ -73,6 +74,13 @@ function acceptanceFixture(t, { targets = ['omega'], holdFirstResponse = true } 
       newSearchEventId: () => `00000000-0000-4000-8000-${String(++sequence).padStart(12, '0')}`,
       workerBase: () => 'https://offline.invalid/api', wait: async () => {},
       fetchJsonWithRetry: async (url, options) => {
+        if (new URL(url).pathname === '/api/search/job') {
+          assert.equal(options.method, undefined);
+          const id = new URL(url).searchParams.get('id');
+          lookups.push({id});
+          if (!acceptedJobs.has(id)) throw Object.assign(new Error('job not found'), {status: 404});
+          return {data: {job: acceptedJobs.get(id)}};
+        }
         assert.equal(new URL(url).pathname, '/api/search/start');
         assert.equal(options.method, 'POST');
         const body = JSON.parse(options.body);
@@ -103,7 +111,7 @@ function acceptanceFixture(t, { targets = ['omega'], holdFirstResponse = true } 
     for (const respond of responses) respond();
     await Promise.allSettled(pages.flatMap(current => current.runs));
   });
-  return { page, storage, requests, acceptedJobs };
+  return { page, storage, requests, lookups, acceptedJobs };
 }
 
 test('each top-player start UUID is saved before the service can accept its request', async t => {
@@ -128,10 +136,11 @@ test('reload after an accepted but unanswered start recovers the same job withou
 
   const reloaded = fixture.page();
   assert.equal(await reloaded.context.resumeTopPlayersTrace(), true);
-  await until(() => fixture.requests.length === 2);
+  await until(() => fixture.lookups.length === 1);
   await Promise.all(reloaded.runs);
 
-  assert.equal(fixture.requests[1].body.searchId, originalId, 'resume must recover the accepted UUID');
+  assert.equal(fixture.lookups[0].id, originalId, 'resume must recover the accepted UUID through a read');
+  assert.equal(fixture.requests.length, 1, 'reload must not repeat the start POST');
   assert.equal(fixture.acceptedJobs.size, 1, 'a lost response must not create another server search');
   const row = JSON.parse(fixture.storage.get('top')).results[0];
   assert.equal(row.searchId, originalId);
@@ -139,7 +148,7 @@ test('reload after an accepted but unanswered start recovers the same job withou
   assert.equal(row.job.shortestVerified, true);
 });
 
-test('a saved queued target keeps its already assigned UUID when resuming', async t => {
+test('a saved queued target checks its assigned UUID and pauses if the server has no job', async t => {
   const fixture = acceptanceFixture(t, { holdFirstResponse: false });
   const searchId = '00000000-0000-4000-8000-000000000099';
   fixture.storage.set('top', JSON.stringify({
@@ -150,11 +159,14 @@ test('a saved queued target keeps its already assigned UUID when resuming', asyn
   assert.equal(await reloaded.context.resumeTopPlayersTrace(), true);
   await Promise.all(reloaded.runs);
 
-  assert.equal(fixture.requests[0].body.searchId, searchId);
-  assert.equal(fixture.requests[0].savedAtDispatch.results[0].searchId, searchId);
+  assert.equal(fixture.lookups[0].id, searchId);
+  assert.equal(fixture.requests.length, 0);
+  const saved = JSON.parse(fixture.storage.get('top')).results[0];
+  assert.equal(saved.searchId, searchId);
+  assert.equal(saved.status, 'paused');
 });
 
-test('an older row with only a server job ID reuses that ID when it needs another start request', async t => {
+test('an older failed server job stays saved without an automatic restart', async t => {
   const fixture = acceptanceFixture(t, { holdFirstResponse: false });
   const jobId = '00000000-0000-4000-8000-000000000088';
   fixture.storage.set('top', JSON.stringify({
@@ -165,23 +177,22 @@ test('an older row with only a server job ID reuses that ID when it needs anothe
     }],
   }));
   const reloaded = fixture.page();
-  assert.equal(await reloaded.context.resumeTopPlayersTrace(), true);
+  assert.equal(await reloaded.context.resumeTopPlayersTrace(), false);
   await Promise.all(reloaded.runs);
 
-  assert.equal(fixture.requests[0].body.searchId, jobId);
-  assert.equal(fixture.requests[0].savedAtDispatch.results[0].searchId, jobId);
+  assert.equal(fixture.requests.length, 0);
+  assert.equal(JSON.parse(fixture.storage.get('top')).results[0].job.id, jobId);
 });
 
-test('an older queued target without an ID saves its new UUID before its first resumable start', async t => {
+test('an older queued target without an ID waits for an explicit batch start', async t => {
   const fixture = acceptanceFixture(t);
   fixture.storage.set('top', JSON.stringify({
     start: 'alpha', policyVersion: 'fresh-search-v2', ts: Date.now(),
     results: [{ player: { username: 'omega' }, status: 'queued', job: null }],
   }));
-  assert.equal(await fixture.page().context.resumeTopPlayersTrace(), true);
-  await until(() => fixture.requests.length === 1);
-
-  const request = fixture.requests[0];
-  assert.ok(request.body.searchId);
-  assert.equal(request.savedAtDispatch.results[0].searchId, request.body.searchId);
+  const reloaded = fixture.page();
+  assert.equal(await reloaded.context.resumeTopPlayersTrace(), false);
+  await Promise.all(reloaded.runs);
+  assert.equal(fixture.requests.length, 0);
+  assert.equal(JSON.parse(fixture.storage.get('top')).results[0].searchId, undefined);
 });

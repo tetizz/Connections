@@ -1,6 +1,7 @@
 // Job-owned bidirectional BFS. Queues and visited records live in native
 // storage, so a large frontier is never sliced away or copied into job JSON.
 const PREFIX = 'full-bfs:v1:';
+const generationId = value => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
 // Two visited lookups per edge stay within the native 128-key batch limit.
 const PAGE = 64;
 const name = value => typeof value === 'string' && /^[a-z0-9_-]{1,50}$/.test(value) ? value : '';
@@ -80,11 +81,39 @@ function result(meta) {
   return {accepted:true, version:meta.version, expanded:meta.expanded, visited:meta.visited,
     incomplete:meta.incomplete, best:meta.best?.chain || null, terminal:meta.terminal || null};
 }
+function generationStorage(transaction, generation) {
+  if (generation === undefined) return transaction;
+  const scopedKey = key => `${PREFIX}${generation}:${key.slice(PREFIX.length)}`;
+  return {
+    async get(key) {
+      if (!Array.isArray(key)) return transaction.get(scopedKey(key));
+      const values = await transaction.get(key.map(scopedKey));
+      const found = new Map();
+      for (const logical of key) {
+        const physical = scopedKey(logical);
+        if (values instanceof Map ? values.has(physical) : Object.hasOwn(values || {}, physical)) {
+          found.set(logical, values instanceof Map ? values.get(physical) : values[physical]);
+        }
+      }
+      return found;
+    },
+    put(key, value) {
+      if (typeof key === 'string') return transaction.put(scopedKey(key), value);
+      return transaction.put(Object.fromEntries(Object.entries(key).map(([name, entry]) => [scopedKey(name), entry])));
+    },
+    delete(key) {
+      return transaction.delete(Array.isArray(key) ? key.map(scopedKey) : scopedKey(key));
+    },
+  };
+}
 export async function pagedSearchAction(nativeStorage, action, input = {}) {
   if(typeof nativeStorage.transaction!=='function')return{accepted:false};
-  return nativeStorage.transaction(async storage => {
-    const job=await storage.get('job');
+  return nativeStorage.transaction(async transaction => {
+    const job=await transaction.get('job');
     if(!owns(job,input.token))return{accepted:false};
+    if ((job.generation !== undefined || input.generation !== undefined) &&
+        (!generationId(job.generation) || input.generation !== job.generation)) return {accepted:false};
+    const storage = generationStorage(transaction, job.generation);
     const meta=await initialize(storage,job);if(!meta)return{accepted:false};
     if(action==='full-bfs-load') {
       if(meta.terminal)return result(meta);

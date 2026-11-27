@@ -27,6 +27,19 @@ const searchJobKey = (id) => `search:job:${SEARCH_POLICY_VERSION}:${id}`;
 const searchPublicJobKey = (id) => `search:public:${SEARCH_POLICY_VERSION}:${id}`;
 const searchFinishedJobKey = (id) => `search:public-finished:${SEARCH_POLICY_VERSION}:${id}`;
 const searchDurableName = (id) => `${SEARCH_POLICY_VERSION}:${id}`;
+const searchGeneration = job => job?.generation ?? null;
+const validSearchGeneration = value => typeof value === "string" &&
+  /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
+const restartableSearch = job => job?.status === "failed" || job?.status === "expired";
+const generationMatches = (job, expected) => searchGeneration(job) === (expected ?? null);
+const searchAttemptStamp = job => job ? {
+  generation: searchGeneration(job), createdAt: job.createdAt, status: job.status,
+} : null;
+function liveStoredSearchJob(raw) {
+  if (raw?.policyVersion !== SEARCH_POLICY_VERSION ||
+      Date.now() - Number(raw.updatedAt || raw.createdAt || 0) >= SEARCH_JOB_TTL_SECONDS * 1000) return null;
+  return searchJobShape({...raw, createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : 0});
+}
 const CACHE_SCHEMA_VERSION = 2;
 const CACHED_GAMES_OBSERVED_AT = Symbol("cached-games-observed-at");
 const TTL_SECONDS = 7 * 24 * 60 * 60;
@@ -159,7 +172,7 @@ export class SearchJobObject {
   }
 
   async applyAction(action, body = {}) {
-    if (!["read", "write", "claim", "update", "update-owned"].includes(action)) {
+    if (!["read", "start", "write", "claim", "update", "update-owned"].includes(action)) {
       const current = await this.readJob();
       if (current?.runControl?.stopReason) {
         return { status: 200, body: { accepted: false } };
@@ -183,6 +196,12 @@ export class SearchJobObject {
     if (action === "read") {
       return { status: 200, body: { job: await this.readJob() } };
     }
+    if (action === "start") {
+      const requested = searchJobShape(body.job);
+      if (!requested?.generation) return { status: 400, body: { error: "invalid search attempt" } };
+      const saved = await this.startJob(requested, body.previous);
+      return { status: 200, body: { job: saved } };
+    }
     if (action === "write") {
       const shaped = searchJobShape(body.job);
       if (!shaped) return { status: 400, body: { error: "invalid job" } };
@@ -191,11 +210,12 @@ export class SearchJobObject {
     }
     if (action === "update") {
       const current = await this.readJob();
-      if (!current) return { status: 200, body: { job: null } };
+      if (!current || !generationMatches(current, body.generation)) return { status: 200, body: { job: null } };
       if (current.runControl?.stopReason) return { status: 200, body: { job: current } };
       const next = searchJobShape({
         ...current,
         ...(body.patch || {}),
+        generation: current.generation,
         stats: body.patch?.stats || current.stats,
         updatedAt: Date.now(),
       });
@@ -205,7 +225,7 @@ export class SearchJobObject {
     }
     if (action === "claim") {
       const current = await this.readJob();
-      if (!current || !isActiveSearchStatus(current.status)) {
+      if (!current || !generationMatches(current, body.generation) || !isActiveSearchStatus(current.status)) {
         return { status: 200, body: { job: null } };
       }
       const token = cleanAnalyticsId(body.token);
@@ -226,19 +246,20 @@ export class SearchJobObject {
     if (action === "update-owned") {
       const current = await this.readJob();
       const token = cleanAnalyticsId(body.token);
-      if (!current || current.runControl?.stopReason || current.processingToken !== token) {
+      if (!current || !generationMatches(current, body.generation) || current.runControl?.stopReason || current.processingToken !== token) {
         return { status: 200, body: { job: null } };
       }
       const patch = body.patch || {};
       const next = searchJobShape({
         ...current,
         ...patch,
+        generation: current.generation,
         processingToken: patch.processingToken ?? token,
         stats: patch.stats || current.stats,
         updatedAt: Date.now(),
       });
       if (!next) return { status: 200, body: { job: null } };
-      const saved = await this.writeJob(next);
+      const saved = await this.writeJob(next, false, token);
       return { status: 200, body: { job: saved } };
     }
     return { status: 404, body: { error: "not found" } };
@@ -246,47 +267,91 @@ export class SearchJobObject {
 
   async readJob() {
     const raw = await this.state.storage.get("job");
-    if (raw?.policyVersion !== SEARCH_POLICY_VERSION) return null;
-    const job = searchJobShape({ ...raw, createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : 0 });
+    const job = liveStoredSearchJob(raw);
     if (!job) return null;
-    if (job.runControl.stopReason && !raw.runControl?.stopReason) {
-      await this.state.storage.put("job", job);
-      await this.scheduleAlarm(job);
-      console.warn(JSON.stringify({ event: "search_run_stopped", jobId: job.id, reason: job.runControl.stopReason }));
-    }
-    if (Date.now() - Number(job.updatedAt || job.createdAt || 0) < SEARCH_JOB_TTL_SECONDS * 1000) {
-      return job;
-    }
-    await this.state.storage.deleteAlarm?.();
-    await this.state.storage.deleteAll();
-    return null;
-  }
-
-  async writeJob(job, claim = false) {
-    const existing = await this.state.storage.get("job");
-    const saved = boundSearchRun(job, existing?.policyVersion === SEARCH_POLICY_VERSION ? existing : null, claim);
-    await this.state.storage.put("job", saved);
-    await this.scheduleAlarm(saved);
+    if (!job.runControl.stopReason || raw.runControl?.stopReason) return job;
+    // A deadline read is a write only while it still describes the saved attempt.
+    const saved = await this.jobTransaction(async storage => {
+      const current = await storage.get("job");
+      if (!current || !generationMatches(current, job.generation)) return null;
+      const stopped = liveStoredSearchJob(current);
+      if (!stopped || !stopped.runControl.stopReason || current.runControl?.stopReason) return stopped;
+      await storage.put("job", stopped);
+      await this.scheduleAlarm(stopped, storage);
+      return stopped;
+    });
     return saved;
   }
 
-  async scheduleAlarm(job) {
-    if (typeof this.state.storage.setAlarm === "function") {
+  jobTransaction(operation) {
+    const storage = this.state.storage;
+    return typeof storage.transaction === "function" ? storage.transaction(operation) : operation(storage);
+  }
+
+  async startJob(requested, previous) {
+    const saved = await this.jobTransaction(async storage => {
+      const current = liveStoredSearchJob(await storage.get("job"));
+      if (current && (generationMatches(current, requested.generation) || !restartableSearch(current) || !previous ||
+          previous.status !== current.status || previous.createdAt !== current.createdAt ||
+          !generationMatches(current, previous.generation))) return current;
+      if (Date.now() - requested.createdAt >= SEARCH_JOB_TTL_SECONDS * 1000) return null;
+      await storage.put("job", requested);
+      await this.scheduleAlarm(requested, storage);
+      return requested;
+    });
+    return saved;
+  }
+
+  async writeJob(job, claim = false, expectedToken) {
+    const saved = await this.jobTransaction(async storage => {
+      const raw = await storage.get("job");
+      const current = raw?.policyVersion === SEARCH_POLICY_VERSION ? raw : null;
+      if (!generationMatches(current, job.generation) ||
+          (expectedToken !== undefined && current?.processingToken !== expectedToken)) return null;
+      if ((claim || expectedToken !== undefined) && !isActiveSearchStatus(current?.status)) return null;
+      if (claim && current?.processingToken !== job.processingToken &&
+          Number(current?.processingUntil || 0) > Date.now()) return current;
+      const next = boundSearchRun(job, current, claim);
+      await storage.put("job", next);
+      await this.scheduleAlarm(next, storage);
+      return next;
+    });
+    return saved;
+  }
+
+  async scheduleAlarm(job, storage) {
+    if (!storage) {
+      return this.jobTransaction(async transaction => {
+        const latest = await transaction.get("job");
+        if (latest && generationMatches(latest, job.generation)) await this.scheduleAlarm(latest, transaction);
+      });
+    }
+    // This DO is SQLite-backed, where native storage also participates in its transaction.
+    const alarms = typeof storage.setAlarm === "function" ? storage : this.state.storage;
+    if (typeof alarms.setAlarm === "function") {
       const expiresAt = Number(job.updatedAt || job.createdAt || Date.now()) + SEARCH_JOB_TTL_SECONDS * 1000;
       const processingUntil = Number(job.processingUntil || 0);
       const resumeAt = isActiveSearchStatus(job.status)
         ? Math.min(job.runControl.deadlineAt, Math.max(Date.now() + 1000, processingUntil))
         : expiresAt;
       const alarmAt = Math.min(expiresAt, resumeAt);
-      const existing = typeof this.state.storage.getAlarm === "function" ? await this.state.storage.getAlarm() : null;
-      if (existing == null || Number(existing) !== alarmAt) await this.state.storage.setAlarm(alarmAt);
+      const existing = typeof alarms.getAlarm === "function" ? await alarms.getAlarm() : null;
+      if (existing == null || Number(existing) !== alarmAt) await alarms.setAlarm(alarmAt);
     }
   }
 
   async alarm() {
     const job = await this.readJob();
     if (!job) {
-      await this.state.storage.deleteAlarm?.();
+      const storage = this.state.storage;
+      const latest = liveStoredSearchJob(await storage.get("job"));
+      if (latest) {
+        await this.scheduleAlarm(latest);
+        return;
+      }
+      // SQLite deleteAll has its own transaction. The input gate protects this
+      // read-to-write sequence, with no intervening external I/O.
+      await Promise.all([storage.deleteAll(), storage.deleteAlarm?.()]);
       return;
     }
     if (!isActiveSearchStatus(job.status)) {
@@ -634,7 +699,7 @@ async function handleSearchStart(request, env, ctx) {
   if (!start || !target || start === target) return json({ error: "missing fields" }, 400);
 
   const existing = await readSearchJob(env, id);
-  if (existing && !["expired", "failed"].includes(existing.status)) {
+  if (existing && !restartableSearch(existing)) {
     if (existing.start !== start || existing.target !== target || existing.range !== range) {
       return json({
         error: "search id already belongs to a different player pair",
@@ -665,6 +730,7 @@ async function handleSearchStart(request, env, ctx) {
   const incumbent = await readVerifiedPairForDisplay(env, start, target, range).catch(() => null);
   const requestedJob = searchJobShape({
     id,
+    generation: crypto.randomUUID(),
     start,
     target,
     range,
@@ -680,7 +746,16 @@ async function handleSearchStart(request, env, ctx) {
     createdAt: Date.now(),
     updatedAt: Date.now(),
   });
-  const job = await writeSearchJob(env, requestedJob);
+  const job = await startSearchJob(env, requestedJob, existing);
+  if (!job) {
+    return json({ error: "Search start was not confirmed. Retry with the same search ID.", jobId: id }, 503, "no-store");
+  }
+  if (!generationMatches(job, requestedJob.generation)) {
+    if (job.start !== start || job.target !== target || job.range !== range) {
+      return json({ error: "search id already belongs to a different player pair" }, 409, "no-store");
+    }
+    return json({ ok: true, job: publicSearchJob(job), reused: true }, 200, "no-store");
+  }
   if (ctx?.waitUntil && isActiveSearchStatus(job.status)) {
     ctx.waitUntil(runSearchJob(env, job).catch((error) => {
       console.warn(JSON.stringify({
@@ -841,7 +916,7 @@ async function handleSearchJob(url, env, ctx) {
       const publicJob = await readPublicSearchJob(env, id);
       if (publicJob) {
         if (ctx?.waitUntil && isActiveSearchStatus(publicJob.status)) {
-          ctx.waitUntil(kickSearchJobChunk(env, id).catch((error) => {
+          ctx.waitUntil(kickSearchJobChunk(env, id, {generation: searchGeneration(publicJob)}).catch((error) => {
             console.warn(JSON.stringify({
               event: "public_search_poll_kick_failed",
               jobId: id,
@@ -863,7 +938,7 @@ async function handleSearchJob(url, env, ctx) {
     if (isActiveSearchStatus(job.status) &&
         Date.now() >= Number(job.processingUntil || 0)) {
       if (activeIdleMs >= SEARCH_POLL_FORCE_AFTER_MS) {
-        job = await kickSearchJobChunk(env, id, { force: true, timeBudgetMs: SEARCH_CHUNK_TIME_MS }) ||
+        job = await kickSearchJobChunk(env, id, { force: true, timeBudgetMs: SEARCH_CHUNK_TIME_MS, generation: searchGeneration(job) }) ||
           await readSearchJob(env, id) ||
           job;
         return json({ ok: true, job: publicSearchJob(job) }, 200, "no-store");
@@ -878,7 +953,7 @@ async function handleSearchJob(url, env, ctx) {
         }));
         return json({ ok: true, job: publicSearchJob(job) }, 200, "no-store");
       }
-      job = await kickSearchJobChunk(env, id) || await readSearchJob(env, id) || job;
+      job = await kickSearchJobChunk(env, id, {generation: searchGeneration(job)}) || await readSearchJob(env, id) || job;
     }
     return json({ ok: true, job: publicSearchJob(job) }, 200, "no-store");
   } catch (error) {
@@ -910,18 +985,20 @@ async function recoverStaleSearchLease(env, id, job) {
     processingUntil: 0,
     processingToken: "",
     progress: "Resuming interrupted search.",
-  });
+  }, searchGeneration(job));
 }
 
 async function kickSearchJobChunk(env, id, options = {}) {
   const job = await readSearchJob(env, id);
   if (!job || !isActiveSearchStatus(job.status)) return job;
+  if (Object.hasOwn(options, "generation") && !generationMatches(job, options.generation)) return null;
   const cachedShorterCheck = Boolean(job.refreshCached && job.chain?.found);
   return runSearchJobChunk(env, id, {
     expansionBudget: cachedShorterCheck ? CACHED_SHORTER_CHECK_CHUNK_EXPANSIONS : SEARCH_CHUNK_EXPANSIONS,
     timeBudgetMs: Number(options.timeBudgetMs) || (cachedShorterCheck ? CACHED_SHORTER_CHECK_TIME_MS : SEARCH_CHUNK_TIME_MS),
     concurrency: cachedShorterCheck ? CACHED_SHORTER_CHECK_CONCURRENCY : SEARCH_EXPANSION_CONCURRENCY,
     force: Boolean(options.force),
+    generation: searchGeneration(job),
   });
 }
 
@@ -944,14 +1021,16 @@ function isStaleForClient(job, minExpanded, minCached) {
 
 async function runSearchJob(env, queuedJob) {
   const deadline = Date.now() + SEARCH_BACKGROUND_TIME_MS;
+  const generation = searchGeneration(queuedJob);
   let job = await readSearchJob(env, queuedJob.id);
-  while (job && isActiveSearchStatus(job.status) && Date.now() < deadline) {
+  while (job && generationMatches(job, generation) && isActiveSearchStatus(job.status) && Date.now() < deadline) {
     const cachedShorterCheck = Boolean(job.refreshCached && job.chain?.found);
     const nextJob = await runSearchJobChunk(env, queuedJob.id, {
       expansionBudget: cachedShorterCheck ? CACHED_SHORTER_CHECK_CHUNK_EXPANSIONS : SEARCH_CHUNK_EXPANSIONS,
       timeBudgetMs: cachedShorterCheck ? CACHED_SHORTER_CHECK_TIME_MS : SEARCH_CHUNK_TIME_MS,
       concurrency: cachedShorterCheck ? CACHED_SHORTER_CHECK_CONCURRENCY : SEARCH_EXPANSION_CONCURRENCY,
       invocationDeadline: deadline,
+      generation,
     });
     if (!nextJob || Number(nextJob.processingUntil || 0) > Date.now()) break;
     job = nextJob;
@@ -967,6 +1046,7 @@ async function refreshCachedPairInBackground(env, cachedJob) {
   search.fastLaneChecked = true;
   const refreshJob = searchJobShape({
     ...shaped,
+    generation: undefined,
     runControl: undefined,
     id: cleanAnalyticsId(`refresh-${shaped.id}`) || crypto.randomUUID(),
     status: "running",
@@ -996,14 +1076,16 @@ async function runSearchJobChunk(env, id, options = {}) {
   const ownerToken = cleanAnalyticsId(options.ownerToken) || crypto.randomUUID();
   let job = await readSearchJob(env, id);
   if (!job || !isActiveSearchStatus(job.status)) return job;
+  const generation = searchGeneration(job);
+  if (Object.hasOwn(options, "generation") && generation !== options.generation) return null;
   if (Number(job.processingUntil || 0) > Date.now()) {
     if (!options.force) return job;
     await updateSearchJob(env, id, {
       processingUntil: 0,
       processingToken: "",
-    });
+    }, generation);
   }
-  job = await claimSearchJob(env, id, ownerToken, SEARCH_LEASE_MS);
+  job = await claimSearchJob(env, id, ownerToken, SEARCH_LEASE_MS, generation);
   if (!job || job.processingToken !== ownerToken) return job;
 
   const startedAt = job.startedAt || Date.now();
@@ -1020,7 +1102,7 @@ async function runSearchJobChunk(env, id, options = {}) {
       stats: { ...stats },
       search,
       ...patch,
-    });
+    }, generation);
     if (!nextJob || !isActiveSearchStatus(nextJob.status)) throw new Error("search lease lost");
     job = nextJob;
   };
@@ -1035,7 +1117,7 @@ async function runSearchJobChunk(env, id, options = {}) {
     processingUntil: 0,
     processingToken: "",
     startedAt,
-  });
+  }, generation);
 
   await progress(job.progress || "Checking players");
   try {
@@ -1147,7 +1229,7 @@ async function runSearchJobChunk(env, id, options = {}) {
               cachedAt: Date.now(),
               processingUntil: Date.now() + SEARCH_LEASE_MS,
               startedAt,
-            });
+            }, generation);
             if (!updated) throw new Error("search lease lost");
             job = updated;
           } else {
@@ -1220,7 +1302,7 @@ async function runSearchJobChunk(env, id, options = {}) {
           processingUntil: searchPauseUntil(Math.max(Number(result.pauseMs)||0, Math.min(300000, 1000 * 2 ** Math.min(search.stalledChunks,8)))),
           processingToken: "",
           startedAt,
-        });
+        }, generation);
       }
       search.stalledChunks = 0;
       if (job.policyVersion !== SEARCH_POLICY_VERSION && job.chain?.found && job.refreshCached && Number(stats.expanded || 0) >= CACHED_SHORTER_CHECK_EXPANSIONS) {
@@ -1248,7 +1330,7 @@ async function runSearchJobChunk(env, id, options = {}) {
         processingUntil: searchPauseUntil(result.pauseMs),
         processingToken: "",
         startedAt,
-      });
+      }, generation);
     }
 
     if (result?.status === "timeout") {
@@ -1368,7 +1450,7 @@ async function runSearchJobChunk(env, id, options = {}) {
     return readSearchJob(env, id);
   } catch (error) {
     if (error?.message === "search lease lost") return readSearchJob(env, id);
-    await failSearchJob(env, id, error, ownerToken);
+    await failSearchJob(env, id, error, ownerToken, generation);
     return readSearchJob(env, id);
   }
 }
@@ -1409,7 +1491,8 @@ function monthlyWinProofs(username, games, getMonthEdges = null) {
 
 async function twoHopRequest(env, job, action, payload, signal) {
   if (signal?.aborted) throw abortSignalError(signal);
-  const input = {scope:certificateScope(job),token:job.processingToken,...payload};
+  const input = {scope:certificateScope(job),token:job.processingToken,...payload,
+    ...(job.generation ? {generation: job.generation} : {})};
   let body;
   try {
     const local = env.__SEARCH_JOB_LOCAL;
@@ -2085,10 +2168,10 @@ async function completeSearchJob(env, job, patch, ownerToken = "") {
     updatedAt: Date.now(),
   };
   const next = ownerToken
-    ? await updateOwnedSearchJob(env, job.id, ownerToken, update)
-    : await updateSearchJob(env, job.id, update);
-  if (ownerToken && !next) return;
-  const completed = next || { ...job, ...preparedPatch };
+    ? await updateOwnedSearchJob(env, job.id, ownerToken, update, searchGeneration(job))
+    : await updateSearchJob(env, job.id, update, searchGeneration(job));
+  if (!next) return;
+  const completed = next;
   if (completed?.status === "found" && completed.chain?.found) {
     await writePairChain(env, completed);
     await writeFastLaneFragments(env, completed);
@@ -2097,7 +2180,7 @@ async function completeSearchJob(env, job, patch, ownerToken = "") {
   if (event) await saveAnalyticsEvent(env, event, { skipRoutePromotion: completed?.policyVersion === SEARCH_POLICY_VERSION });
 }
 
-async function failSearchJob(env, id, error, ownerToken = "") {
+async function failSearchJob(env, id, error, ownerToken, generation) {
   const retryable = isRateLimitError(error) || error instanceof UpstreamHTTPError ||
     error?.name === 'AbortError' || error?.name === 'TypeError';
   const patch = {
@@ -2112,8 +2195,8 @@ async function failSearchJob(env, id, error, ownerToken = "") {
     updatedAt: Date.now(),
   };
   const job = ownerToken
-    ? await updateOwnedSearchJob(env, id, ownerToken, patch)
-    : await updateSearchJob(env, id, patch);
+    ? await updateOwnedSearchJob(env, id, ownerToken, patch, generation)
+    : await updateSearchJob(env, id, patch, generation);
   if (ownerToken && !job) return;
   const event = searchJobAnalyticsEvent(job);
   if (event) await saveAnalyticsEvent(env, event, { skipRoutePromotion: job?.policyVersion === SEARCH_POLICY_VERSION });
@@ -4355,7 +4438,7 @@ async function readSearchJob(env, id) {
       return await updateSearchJob(env,id,{search:{...initialSearchState(job.start,job.target),
         profileChecked:job.search.profileChecked,fastLaneChecked:true,pagedSearchRequested:true},
         status:'running',processingUntil:0,processingToken:'',shortestVerified:false,
-        progress:'Resuming the saved route with a full-history search.'})||job;
+        progress:'Resuming the saved route with a full-history search.'}, searchGeneration(job))||job;
     }
     return job;
   }
@@ -4372,8 +4455,8 @@ async function readSearchJob(env, id) {
 async function writeSearchJob(env, job) {
   const shaped = searchJobShape(job);
   const durable = await durableSearchJobRequest(env, shaped.id, "write", { job: shaped }, { timeoutMs: SEARCH_DURABLE_WRITE_TIMEOUT_MS });
-  if (durable.used && durable.job) {
-    await writePublicSearchJob(env, durable.job);
+  if (durable.used) {
+    if (durable.job) await writePublicSearchJob(env, durable.job);
     return durable.job;
   }
   await env.GAMES_CACHE.put(searchJobKey(shaped.id), JSON.stringify(shaped), {
@@ -4384,14 +4467,24 @@ async function writeSearchJob(env, job) {
   return shaped;
 }
 
-async function updateSearchJob(env, id, patch) {
-  const durable = await durableSearchJobRequest(env, id, "update", { patch }, { timeoutMs: SEARCH_DURABLE_WRITE_TIMEOUT_MS });
-  if (durable.used && durable.job) {
-    await writePublicSearchJob(env, durable.job);
+async function startSearchJob(env, requested, existing) {
+  const durable = await durableSearchJobRequest(env, requested.id, "start",
+    { job: requested, previous: searchAttemptStamp(existing) }, { timeoutMs: SEARCH_DURABLE_WRITE_TIMEOUT_MS });
+  if (durable.used) {
+    if (durable.job?.generation === requested.generation) await writePublicSearchJob(env, durable.job);
+    return durable.job;
+  }
+  return writeSearchJob(env, requested);
+}
+
+async function updateSearchJob(env, id, patch, generation) {
+  const durable = await durableSearchJobRequest(env, id, "update", { patch, generation }, { timeoutMs: SEARCH_DURABLE_WRITE_TIMEOUT_MS });
+  if (durable.used) {
+    if (durable.job) await writePublicSearchJob(env, durable.job);
     return durable.job;
   }
   const current = await readSearchJob(env, id);
-  if (!current) return null;
+  if (!current || !generationMatches(current, generation)) return null;
   if (current.runControl?.stopReason) return current;
   return writeSearchJob(env, boundSearchRun({
     ...current,
@@ -4401,15 +4494,14 @@ async function updateSearchJob(env, id, patch) {
   }, current));
 }
 
-async function claimSearchJob(env, id, token, leaseMs) {
-  const durable = await durableSearchJobRequest(env, id, "claim", { token, leaseMs }, { timeoutMs: SEARCH_DURABLE_WRITE_TIMEOUT_MS });
-  if (durable.used && durable.job) {
-    await writePublicSearchJob(env, durable.job);
+async function claimSearchJob(env, id, token, leaseMs, generation) {
+  const durable = await durableSearchJobRequest(env, id, "claim", { token, leaseMs, generation }, { timeoutMs: SEARCH_DURABLE_WRITE_TIMEOUT_MS });
+  if (durable.used) {
+    if (durable.job) await writePublicSearchJob(env, durable.job);
     return durable.job;
   }
-  if (durable.used && !durable.timedOut) return durable.job;
   const current = await readSearchJob(env, id);
-  if (!current || !isActiveSearchStatus(current.status)) return null;
+  if (!current || !generationMatches(current, generation) || !isActiveSearchStatus(current.status)) return null;
   if (Number(current.processingUntil || 0) > Date.now() && current.processingToken !== token) return current;
   return writeSearchJob(env, boundSearchRun({
     ...current,
@@ -4420,15 +4512,14 @@ async function claimSearchJob(env, id, token, leaseMs) {
   }, current, true));
 }
 
-async function updateOwnedSearchJob(env, id, token, patch) {
-  const durable = await durableSearchJobRequest(env, id, "update-owned", { token, patch }, { timeoutMs: SEARCH_DURABLE_WRITE_TIMEOUT_MS });
-  if (durable.used && durable.job) {
-    await writePublicSearchJob(env, durable.job);
+async function updateOwnedSearchJob(env, id, token, patch, generation) {
+  const durable = await durableSearchJobRequest(env, id, "update-owned", { token, patch, generation }, { timeoutMs: SEARCH_DURABLE_WRITE_TIMEOUT_MS });
+  if (durable.used) {
+    if (durable.job) await writePublicSearchJob(env, durable.job);
     return durable.job;
   }
-  if (durable.used && !durable.timedOut) return durable.job;
   const current = await readSearchJob(env, id);
-  if (!current || current.runControl?.stopReason || current.processingToken !== token) return null;
+  if (!current || !generationMatches(current, generation) || current.runControl?.stopReason || current.processingToken !== token) return null;
   return writeSearchJob(env, boundSearchRun({
     ...current,
     ...patch,
@@ -4482,7 +4573,7 @@ async function writePublicSearchJob(env, job) {
     publicSearchWrites.set(env.GAMES_CACHE, recent);
   }
   const serialized = JSON.stringify(publicJob);
-  const critical = JSON.stringify([publicJob.status, publicJob.error, publicJob.chain,
+  const critical = JSON.stringify([publicJob.generation, publicJob.status, publicJob.error, publicJob.chain,
     publicJob.shortestVerified, publicJob.incomplete, publicJob.runControl?.stopReason]);
   const previous = recent.get(publicJob.id);
   if (previous?.serialized === serialized ||
@@ -5292,6 +5383,7 @@ function chainShape(rawChain, target, maxNodes=MAX_CHAIN_NODES) {
 function searchJobShape(job) {
   if (!job || typeof job !== "object") return null;
   if (job.policyVersion != null && job.policyVersion !== SEARCH_POLICY_VERSION) return null;
+  if (job.generation != null && !validSearchGeneration(job.generation)) return null;
   const id = cleanAnalyticsId(job.id);
   const start = cleanUsername(job.start);
   const target = cleanUsername(job.target);
@@ -5319,6 +5411,7 @@ function searchJobShape(job) {
   return boundSearchRun({
     id,
     policyVersion: SEARCH_POLICY_VERSION,
+    ...(job.generation ? {generation: job.generation} : {}),
     start,
     target,
     range: cleanRange(job.range) || "auto",
@@ -5357,6 +5450,7 @@ function publicSearchJob(job) {
   return {
     id: shaped.id,
     policyVersion: shaped.policyVersion,
+    ...(shaped.generation ? {generation: shaped.generation} : {}),
     start: shaped.start,
     target: shaped.target,
     range: shaped.range,
@@ -5384,6 +5478,7 @@ function publicSearchJob(job) {
 
 function publicSearchJobShape(job) {
   if (!job || typeof job !== "object" || job.policyVersion !== SEARCH_POLICY_VERSION) return null;
+  if (job.generation != null && !validSearchGeneration(job.generation)) return null;
   const id = cleanAnalyticsId(job.id);
   const start = cleanUsername(job.start);
   const target = cleanUsername(job.target);
@@ -5392,6 +5487,7 @@ function publicSearchJobShape(job) {
   return boundSearchRun({
     id,
     policyVersion: SEARCH_POLICY_VERSION,
+    ...(job.generation ? {generation: job.generation} : {}),
     start,
     target,
     range: cleanRange(job.range) || "auto",

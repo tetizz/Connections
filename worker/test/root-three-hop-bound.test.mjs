@@ -87,6 +87,23 @@ async function healthy(){const f=await fixture();f.data.set(url('bob','2020/01')
 async function roots(f){assert.equal((await f.advance()).status,'running');assert.equal((await f.advance()).status,'running');assert.ok(await f.storage.get('root-three:v1:manifest'));}
 async function bound(f){return rootBoundAction(f.storage,'root-three-read',{scope:certificateScope(f.job()),token:f.job().processingToken});}
 function noPartial(f,name='bzero'){assert.equal(f.writes.some(w=>w.key===`edges:${name}:since:0000/01`||w.key===`games:${name}:since:0000/01`),false);}
+
+test('root authority cannot cross a generation change with matching timestamps and leases', async () => {
+ const f = await healthy();
+ await roots(f);
+ const prior = f.job();
+ const input = {scope:certificateScope(prior), token:prior.processingToken};
+ const saved = await rootBoundAction(f.storage, 'root-three-read', input);
+ assert.equal(saved.accepted, true);
+ const next = {...prior, generation:'22222222-2222-4222-8222-222222222222'};
+ await f.storage.put('job', next);
+ assert.equal(rootBoundFresh(await unpackRootBound(saved.startPackage,saved.targetPackage,saved.startScan), next), false);
+ assert.equal((await rootBoundAction(f.storage, 'root-three-read', input)).accepted, false);
+ assert.equal((await rootBoundAction(f.storage, 'root-three-read', {scope:certificateScope(next),token:next.processingToken})).accepted, false);
+ const before = structuredClone(f.storage.values);
+ assert.equal((await rootBoundAction(f.storage, 'root-three-commit', {...input,package:saved.targetPackage})).accepted, false);
+ assert.deepEqual(f.storage.values, before);
+});
 test('native-shaped complete raw roots authorize streamed3hop and skip older interior months without completing that player',async()=>{const f=await healthy();await roots(f);const before=f.job().stats.expanded;const r=await f.advance();assert.equal(r.status,'found');assert.deepEqual(r.chain.path,['alice','middle','bzero','bob']);assert.deepEqual(r.chain.hops.map(h=>h.url),[1001,3001,2001].map(id=>'https://www.chess.com/game/live/'+id));assert.equal(f.job().stats.expanded,before);assert.ok(!f.calls.includes(url('bzero','2020/01')));assert.equal(r.shortestVerified,false);noPartial(f);});
 test('raw root proof maps retain beyond800 inputs despite capped visited frontier',async()=>{const f=await healthy();f.data.set(url('alice','2020/01'),{games:Array.from({length:901},(_,i)=>game('alice','a'+String(i).padStart(4,'0'),10000+i))});f.data.set(url('bzero','2020/03'),{games:[game('a0000','bzero',3001)]});await roots(f);assert.equal(f.job().search.incomplete,true);assert.equal(f.job().search.forwardVisited.a0000,undefined);const r=await f.advance();assert.equal(r.status,'found');assert.deepEqual(r.chain.path,['alice','a0000','bzero','bob']);assert.equal(r.shortestVerified,false);noPartial(f);});
 test('hidden raw two-hop beyond800 prevents negative bound and preserves positive2hop behavior',async()=>{const f=await healthy();f.data.set(url('alice','2020/01'),{games:Array.from({length:901},(_,i)=>game('alice','a'+String(i).padStart(4,'0'),10000+i))});f.data.set(url('bob','2020/01'),{games:[game('a0000','bob',2001)]});await f.advance();const r=await f.advance();assert.equal(r.status,'found');assert.deepEqual(r.chain.path,['alice','a0000','bob']);assert.equal(await f.storage.get('root-three:v1:manifest'),undefined);assert.equal(r.shortestVerified,false);});

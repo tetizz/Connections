@@ -29,6 +29,26 @@ test('near total budget rejects an extra month without deleting prior checkpoint
 test('large monthly proof lists are chunked without truncation and values stay under96KiB',async()=>{const f=await fixture(),h=f.hooks();await h.begin(f.list,f.selected);const urls=Array.from({length:5000},(_,i)=>'https://www.chess.com/game/live/'+(1000+i));await h.month({url:f.selected[0],edges:{beatenByMe:new Map([['z',urls]]),beatMe:new Map()},observedAt:Date.now(),expiresAt:Date.now()+60000});const chunks=[...f.storage.values].filter(([k])=>k.startsWith('month-history:v1:middle:2020-03:'));assert.ok(chunks.length>1);assert.ok(chunks.every(([,v])=>new TextEncoder().encode(v).length<96*1024));const n=f.hooks();await n.begin(f.list,f.selected);assert.deepEqual((await n.read(f.selected[0])).edges.beatenByMe.get('z'),urls);});
 
 test('stored job scope mismatch rejects coherent client package',async()=>{const f=await fixture(),h=f.hooks();await h.begin(f.list,f.selected);const changed=await f.storage.get('job');changed.target='replacement';await f.storage.put('job',changed);await h.month({url:f.selected[0],edges:edge('z',101),observedAt:Date.now(),expiresAt:Date.now()+60000});assert.equal(await f.storage.get('month-history:v1:middle:manifest'),undefined);});
+
+test('a new generation cannot read or overwrite the previous generation monthly evidence', async () => {
+ const f = await fixture();
+ f.job.generation = '11111111-1111-4111-8111-111111111111';
+ await f.storage.put('job', f.job);
+ const old = await one(f);
+ const before = structuredClone(f.storage.values);
+ const next = {...f.job, generation: '22222222-2222-4222-8222-222222222222'};
+ await f.storage.put('job', next);
+ await old.month({url:f.selected[1],edges:edge('stale',202),observedAt:Date.now(),expiresAt:Date.now()+60000});
+ assert.deepEqual(await f.storage.get('month-history:v1:middle:manifest'), before.get('month-history:v1:middle:manifest'));
+ const fresh = createMonthHistoryHooks(next, 'middle', f.request);
+ await fresh.begin(f.list, f.selected);
+ assert.equal(await fresh.read(f.selected[0]), null);
+ await fresh.month({url:f.selected[1],edges:edge('new',303),observedAt:Date.now(),expiresAt:Date.now()+60000});
+ const restored = createMonthHistoryHooks(next, 'middle', f.request);
+ await restored.begin(f.list, f.selected);
+ assert.equal(await restored.read(f.selected[0]), null);
+ assert.ok(await restored.read(f.selected[1]));
+});
 test('index refresh replaces old month package atomically instead of treating stale manifest as a permanent failure',async()=>{const f=await fixture();await one(f);f.list.ts-=1;const h=f.hooks();await h.begin(f.list,f.selected);assert.equal(await h.read(f.selected[0]),null);await h.month({url:f.selected[1],edges:edge('a',202),observedAt:Date.now(),expiresAt:Date.now()+60000});const n=f.hooks();await n.begin(f.list,f.selected);assert.equal(await n.read(f.selected[0]),null);assert.ok(await n.read(f.selected[1]));assert.equal(await f.storage.get('month-history:v1:middle:2020-03:0'),undefined);});
 
 test('more than64 month chunks disables only optional persistence and leaves all adjacency intact',async()=>{const f=await fixture(),h=f.hooks();await h.begin(f.list,f.selected);const urls=Array.from({length:27000},(_,i)=>'https://www.chess.com/game/live/'+(10000+i));const edges={beatenByMe:new Map([['z',urls]]),beatMe:new Map()};await h.month({url:f.selected[0],edges,observedAt:Date.now(),expiresAt:Date.now()+60000});assert.equal(h.active,false);assert.equal(await f.storage.get('month-history:v1:middle:manifest'),undefined);assert.equal(edges.beatenByMe.get('z').length,27000);assert.equal(await h.read(f.selected[0]),null);});

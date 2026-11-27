@@ -82,6 +82,22 @@ test('certificate from a different job cannot be reused',async()=>{
  const input={scope:{...certificateScope(f.job()),id:'different-owned-job'},token:f.job().processingToken};
  assert.equal((await certificateAction(f.storage,'twohop-read',input)).accepted,false);
 });
+
+test('a replacement generation rejects prior certificate reads and delayed commits', async () => {
+ const f = await fixture();
+ await f.advance();
+ const prior = f.job();
+ const scope = certificateScope(prior);
+ const saved = await certificateAction(f.storage, 'twohop-read', {scope, token:prior.processingToken});
+ assert.equal(saved.accepted, true);
+ const next = {...prior, generation:'22222222-2222-4222-8222-222222222222'};
+ await f.storage.put('job', next);
+ const before = structuredClone(f.storage.values);
+ assert.equal((await certificateAction(f.storage, 'twohop-read', {scope, token:prior.processingToken})).accepted, false);
+ assert.equal((await certificateAction(f.storage, 'twohop-commit', {scope, token:prior.processingToken, package:saved.package})).accepted, false);
+ assert.equal((await certificateAction(f.storage, 'twohop-read', {scope:certificateScope(next), token:next.processingToken})).accepted, false);
+ assert.deepEqual(f.storage.values, before);
+});
 test('oversized uncapped evidence falls back without truncating a complete certificate',async()=>{
  const f=await fixture({count:15000});assert.equal((await f.advance()).status,'running');
  assert.equal(await f.storage.get('twohop:v1:manifest'),undefined);

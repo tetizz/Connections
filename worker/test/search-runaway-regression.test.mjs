@@ -375,7 +375,7 @@ test('search start reports the authoritative native outcome before scheduling ba
       async put(key, value) {values.set(key, value);},
     },
     __SEARCH_JOB_LOCAL: {id: f.job.id, object: {async applyAction(action, body) {
-      if (action === 'write') f.advance(api.SEARCH_MAX_LIFETIME_MS + 1000);
+      if (action === 'start') f.advance(api.SEARCH_MAX_LIFETIME_MS + 1000);
       return f.object.applyAction(action, body);
     }}},
   };

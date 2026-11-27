@@ -13,10 +13,12 @@ export async function certificateDigest(value) {
 }
 export function certificateScope(job) {
   return {id:job.id, createdAt:job.createdAt, policyVersion:job.policyVersion,
-    start:job.start, target:job.target, range:job.range, sinceMonth:job.search?.sinceMonth};
+    start:job.start, target:job.target, range:job.range, sinceMonth:job.search?.sinceMonth,
+    ...(job.generation === undefined ? {} : {generation:job.generation})};
 }
 export function eligibleCertificateJob(job, now = Date.now()) {
   return job && job.policyVersion === 'fresh-search-v2' && ['all','auto'].includes(job.range) && job.search?.sinceMonth === '0000/01' &&
+    (job.generation === undefined || typeof job.generation === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(job.generation)) &&
     !job.refreshCached && ['queued','running'].includes(job.status) &&
     Number.isFinite(job.createdAt) && now >= job.createdAt && now < job.createdAt + JOB_TTL;
 }

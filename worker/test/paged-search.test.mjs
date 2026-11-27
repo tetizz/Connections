@@ -103,3 +103,61 @@ test('partial frontiers cannot prove a three-hop candidate while shorter discove
  s=await f.action('full-bfs-stage',{version:w.version,node:w.node,edges:[['middle',url(8002)]],incomplete:true});const candidate=await f.action('full-bfs-advance',{version:s.version});
  assert.equal(candidate.best?.hops.length,3);assert.equal(candidate.terminal,null);
 });
+
+test('a restarted generation gets a fresh frontier beside the previous completed search', async () => {
+  const f = await fixture();
+  const generations = ['10000000-0000-4000-8000-000000000001', '20000000-0000-4000-8000-000000000002'];
+  const job = await f.storage.get('job');
+  job.generation = generations[0];
+  await f.storage.put('job', job);
+  const first = (action, payload = {}) => pagedSearchAction(f.storage, action, {token: f.token, generation: generations[0], ...payload});
+  const loaded = await first('full-bfs-load');
+  const staged = await first('full-bfs-stage', {version: loaded.version, node: loaded.node, edges: []});
+  await first('full-bfs-advance', {version: staged.version});
+  assert.equal((await first('full-bfs-load')).terminal.status, 'not_found');
+  const before = structuredClone(f.storage.values);
+
+  await f.storage.put('job', {...job, generation: generations[1]});
+  const restarted = await pagedSearchAction(f.storage, 'full-bfs-load', {token: f.token, generation: generations[1]});
+  assert.equal(restarted.terminal, null);
+  assert.equal(restarted.node, 'alpha');
+  assert.equal(restarted.expanded, 0);
+  assert.equal(restarted.visited, 2);
+  for (const [key, value] of before) {
+    if (key !== 'job') assert.deepEqual(f.storage.values.get(key), value);
+  }
+});
+
+test('generation gates reject missing, stale, unexpected and invalid native input before writes', async () => {
+  const f = await fixture();
+  const generation = '10000000-0000-4000-8000-000000000001';
+  const other = '20000000-0000-4000-8000-000000000002';
+  let job = await f.storage.get('job');
+  assert.equal((await pagedSearchAction(f.storage, 'full-bfs-load', {token: f.token, generation})).accepted, false);
+  job = {...job, generation};
+  await f.storage.put('job', job);
+  for (const supplied of [undefined, other, '../wrong', '']) {
+    const before = structuredClone(f.storage.values);
+    assert.equal((await pagedSearchAction(f.storage, 'full-bfs-load', {token: f.token, generation: supplied})).accepted, false);
+    assert.deepEqual(f.storage.values, before);
+  }
+  await f.storage.put('job', {...job, generation: '../wrong'});
+  assert.equal((await pagedSearchAction(f.storage, 'full-bfs-load', {token: f.token, generation: '../wrong'})).accepted, false);
+});
+
+test('a generation namespace preserves staged continuation and proof reconstruction', async () => {
+  const f = await fixture();
+  const generation = '30000000-0000-4000-8000-000000000003';
+  await f.storage.put('job', {...await f.storage.get('job'), generation});
+  const action = (kind, payload = {}) => pagedSearchAction(f.storage, kind, {token: f.token, generation, ...payload});
+  let work = await action('full-bfs-load');
+  let staged = await action('full-bfs-stage', {version: work.version, node: work.node, edges: [['middle', url(50001)], ['padding', url(50003)]]});
+  await action('full-bfs-advance', {version: staged.version});
+  work = await action('full-bfs-load');
+  staged = await action('full-bfs-stage', {version: work.version, node: work.node, edges: [['middle', url(50002)]]});
+  const completed = await action('full-bfs-advance', {version: staged.version});
+  assert.equal(completed.terminal.shortestVerified, true);
+  assert.deepEqual(completed.best.path, ['alpha', 'middle', 'omega']);
+  assert.ok([...f.storage.values.keys()].filter(key => key !== 'job').every(key => key.startsWith(`full-bfs:v1:${generation}:`)));
+  assert.deepEqual((await action('full-bfs-load')).best, completed.best);
+});

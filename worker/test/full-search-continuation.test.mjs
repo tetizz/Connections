@@ -21,10 +21,10 @@ test('unmarked legacy paths or malformed proof direction cannot become an incumb
   assert.equal((await r.json()).job.chain,null);
  }
 });
-test('active native work is retained beyond the former two-hour creation expiry',async()=>{
+test('legacy native work stops at the fixed lifetime despite a recent retry update',async()=>{
  const now=Date.now(),values=new Map([['job',api.searchJobShape({id:'long-search',start:'alpha',target:'omega',status:'running',createdAt:now-3*3600000,updatedAt:now,search:api.initialSearchState('alpha','omega')})]]);
- const storage={get:async k=>values.get(k),deleteAll:async()=>values.clear()};
- const object=new SearchJobObject({storage},{});assert.equal((await object.readJob())?.id,'long-search');
+ const storage={get:async k=>values.get(k),put:async(k,v)=>values.set(k,structuredClone(v)),deleteAll:async()=>values.clear()};
+ const object=new SearchJobObject({storage},{}),job=await object.readJob();assert.equal(job?.id,'long-search');assert.equal(job.status,'timeout');assert.equal(job.runControl.stopReason,'deadline');
 });
 
 test('trusted search snapshots and public jobs preserve a65-hop route without silent truncation',()=>{
